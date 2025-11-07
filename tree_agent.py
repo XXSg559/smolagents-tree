@@ -592,14 +592,14 @@ You have been provided with these additional arguments, that you can access dire
     while active_agents and step_number <= max_step:
         next_agents: list[TreeAgent] = []
         for agent in active_agents:
-            branch_agents = await _training_rollout_async_stream(
+            branch_results = await _training_rollout_async_stream(
                 agent,
                 step_number,
                 agent_dict,
                 enable_step_level_branching=enable_step_level_branching,
             )
-            for branch_agent in branch_agents:
-                if branch_agent.memory.steps and isinstance(branch_agent.memory.steps[-1], FinalAnswerStep):
+            for branch_agent, is_final in branch_results:
+                if is_final:
                     finished_agents.append(branch_agent)
                 else:
                     next_agents.append(branch_agent)
@@ -607,19 +607,10 @@ You have been provided with these additional arguments, that you can access dire
         step_number += 1
 
     ### handle max steps reached ###
-    tasks = [
-    asyncio.to_thread(leftover._handle_max_steps_reached, task)
-    for leftover in active_agents
-    ]
-
-    results = await asyncio.gather(*tasks)
-
-    for leftover, final_output in zip(active_agents, results):
-        leftover.memory.steps.append(
-            FinalAnswerStep(handle_agent_output_types(final_output))
-        )
+    # 对于超时的 agents，不需要追加 FinalAnswerStep 到 memory
+    for leftover in active_agents:
+        leftover._handle_max_steps_reached(task)
         finished_agents.append(leftover)
-
     
     ### output ###
     # now we just return the final action outputs of all finished agents
@@ -654,13 +645,14 @@ async def _training_rollout_async_stream(
 
     ### branching ###
     if enable_step_level_branching or agent._find_sub_agent_calls(now_step):
-        cloned_agent = agent_copy(agent_dict, old_memory, old_state)
+        cloned_agent = agent_copy(agent.model, agent_dict, old_memory, old_state)
         branch_agents.append(cloned_agent)
 
-    async def _run_branch(branch_agent: TreeAgent) -> list[StreamEvent]:
+    async def _run_branch(branch_agent: TreeAgent) -> tuple[list[StreamEvent], bool]:
         branch_step = copy.deepcopy(now_step)
         final_action: ActionOutput | None = None
         events: list[StreamEvent] = []
+        is_final = False
 
         def _run_sync():
             nonlocal final_action
@@ -673,32 +665,43 @@ async def _training_rollout_async_stream(
             await asyncio.to_thread(_run_sync)
         except AgentExecutionError as exc:
             branch_step.error = exc
+        
         branch_agent._finalize_step(branch_step)
         branch_agent.memory.steps.append(branch_step)
+        
+        # 标记是否为最终答案，但不追加 FinalAnswerStep
         if final_action and final_action.is_final_answer:
             if branch_agent.final_answer_checks:
                 branch_agent._validate_final_answer(final_action.output)
             branch_step.is_final_answer = True
-            branch_agent.memory.steps.append(FinalAnswerStep(handle_agent_output_types(final_action.output)))
-        return events
+            is_final = True
+        
+        return events, is_final
 
-    branch_events = await asyncio.gather(
+    branch_results = await asyncio.gather(
         *(asyncio.create_task(_run_branch(branch_agent)) for branch_agent in branch_agents)
     )
 
-    return branch_agents
+    return [(agent, is_final) for agent, (_, is_final) in zip(branch_agents, branch_results)]
 
-def agent_copy(agent_dict: dict[str, Any], memory, state) -> TreeAgent:
-    new_agent = TreeAgent.from_dict(agent_dict)
+def agent_copy(original_model, original_dict: dict[str, Any], memory, state) -> TreeAgent:
+    # 通过 from_dict 创建新实例
+    new_agent = TreeAgent.from_dict(original_dict)
+    
+    # 直接复用原 agent 的 model 对象，避免重新初始化和 API key 问题
+    new_agent.model = original_model
+    for sub in new_agent.managed_agents.values():
+        sub.model = original_model
+    # 深拷贝 memory 和 state，避免引用污染
     memo = {
         id(step.error): step.error
         for step in getattr(memory, "steps", [])
         if getattr(step, "error", None) is not None
     }
-    new_agent.memory = copy.deepcopy(memory,memo)
+    new_agent.memory = copy.deepcopy(memory, memo)
     new_agent.state = copy.deepcopy(state)
-    new_agent.model.api_key=os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("deepseek")
 
+    # 同步执行器状态
     new_agent.python_executor.send_variables(variables=new_agent.state)
     new_agent.python_executor.send_tools({**new_agent.tools, **new_agent.managed_agents})
 
