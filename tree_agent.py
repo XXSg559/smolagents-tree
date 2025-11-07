@@ -1,0 +1,710 @@
+### copyform smolagents/code_agent.py ###
+import importlib
+import json
+import os
+import tempfile
+import textwrap
+import time
+import warnings
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from logging import getLogger
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, Type, TypeAlias, TypedDict, Union
+
+import yaml
+from huggingface_hub import create_repo, metadata_update, snapshot_download, upload_folder
+from jinja2 import StrictUndefined, Template
+from rich.console import Group
+from rich.live import Live
+from rich.markdown import Markdown
+from rich.panel import Panel
+from rich.rule import Rule
+from rich.text import Text
+
+import copy
+import asyncio
+from dotenv import load_dotenv
+load_dotenv()
+from smolagents import LiteLLMModel
+
+if TYPE_CHECKING:
+    import PIL.Image
+
+from smolagents.agent_types import AgentAudio, AgentImage, handle_agent_output_types
+from smolagents.default_tools import TOOL_MAPPING, FinalAnswerTool
+from smolagents.local_python_executor import BASE_BUILTIN_MODULES, LocalPythonExecutor, PythonExecutor, fix_final_answer_code
+from smolagents.memory import (
+    ActionStep,
+    AgentMemory,
+    CallbackRegistry,
+    FinalAnswerStep,
+    MemoryStep,
+    PlanningStep,
+    SystemPromptStep,
+    TaskStep,
+    Timing,
+    TokenUsage,
+    ToolCall,
+)
+from smolagents.models import (
+    CODEAGENT_RESPONSE_FORMAT,
+    ChatMessage,
+    ChatMessageStreamDelta,
+    ChatMessageToolCall,
+    MessageRole,
+    Model,
+    agglomerate_stream_deltas,
+    parse_json_if_needed,
+)
+from smolagents.monitoring import (
+    YELLOW_HEX,
+    AgentLogger,
+    LogLevel,
+    Monitor,
+)
+from smolagents.remote_executors import DockerExecutor, E2BExecutor, ModalExecutor, WasmExecutor
+from smolagents.tools import BaseTool, Tool, validate_tool_arguments
+from smolagents.utils import (
+    AgentError,
+    AgentExecutionError,
+    AgentGenerationError,
+    AgentMaxStepsError,
+    AgentParsingError,
+    AgentToolCallError,
+    AgentToolExecutionError,
+    create_agent_gradio_app_template,
+    extract_code_from_text,
+    is_valid_name,
+    make_init_file,
+    parse_code_blobs,
+    truncate_content,
+)
+
+
+logger = getLogger(__name__)
+
+
+def populate_template(template: str, variables: dict[str, Any]) -> str:
+    compiled_template = Template(template, undefined=StrictUndefined)
+    try:
+        return compiled_template.render(**variables)
+    except Exception as e:
+        raise Exception(f"Error during jinja template rendering: {type(e).__name__}: {e}")
+
+
+@dataclass
+class ActionOutput:
+    output: Any
+    is_final_answer: bool
+
+
+@dataclass
+class ToolOutput:
+    id: str
+    output: Any
+    is_final_answer: bool
+    observation: str
+    tool_call: ToolCall
+
+
+class PlanningPromptTemplate(TypedDict):
+    """
+    Prompt templates for the planning step.
+
+    Args:
+        plan (`str`): Initial plan prompt.
+        update_plan_pre_messages (`str`): Update plan pre-messages prompt.
+        update_plan_post_messages (`str`): Update plan post-messages prompt.
+    """
+
+    initial_plan: str
+    update_plan_pre_messages: str
+    update_plan_post_messages: str
+
+
+class ManagedAgentPromptTemplate(TypedDict):
+    """
+    Prompt templates for the managed agent.
+
+    Args:
+        task (`str`): Task prompt.
+        report (`str`): Report prompt.
+    """
+
+    task: str
+    report: str
+
+
+class FinalAnswerPromptTemplate(TypedDict):
+    """
+    Prompt templates for the final answer.
+
+    Args:
+        pre_messages (`str`): Pre-messages prompt.
+        post_messages (`str`): Post-messages prompt.
+    """
+
+    pre_messages: str
+    post_messages: str
+
+
+class PromptTemplates(TypedDict):
+    """
+    Prompt templates for the agent.
+
+    Args:
+        system_prompt (`str`): System prompt.
+        planning ([`~agents.PlanningPromptTemplate`]): Planning prompt templates.
+        managed_agent ([`~agents.ManagedAgentPromptTemplate`]): Managed agent prompt templates.
+        final_answer ([`~agents.FinalAnswerPromptTemplate`]): Final answer prompt templates.
+    """
+
+    system_prompt: str
+    planning: PlanningPromptTemplate
+    managed_agent: ManagedAgentPromptTemplate
+    final_answer: FinalAnswerPromptTemplate
+
+
+EMPTY_PROMPT_TEMPLATES = PromptTemplates(
+    system_prompt="",
+    planning=PlanningPromptTemplate(
+        initial_plan="",
+        update_plan_pre_messages="",
+        update_plan_post_messages="",
+    ),
+    managed_agent=ManagedAgentPromptTemplate(task="", report=""),
+    final_answer=FinalAnswerPromptTemplate(pre_messages="", post_messages=""),
+)
+
+
+@dataclass
+class RunResult:
+    """Holds extended information about an agent run.
+
+    Attributes:
+        output (Any | None): The final output of the agent run, if available.
+        state (Literal["success", "max_steps_error"]): The final state of the agent after the run.
+        steps (list[dict]): The agent's memory, as a list of steps.
+        token_usage (TokenUsage | None): Count of tokens used during the run.
+        timing (Timing): Timing details of the agent run: start time, end time, duration.
+        messages (list[dict]): The agent's memory, as a list of messages.
+            <Deprecated version="1.22.0">
+            Parameter 'messages' is deprecated and will be removed in version 1.25. Please use 'steps' instead.
+            </Deprecated>
+    """
+
+    output: Any | None
+    state: Literal["success", "max_steps_error"]
+    steps: list[dict]
+    token_usage: TokenUsage | None
+    timing: Timing
+
+    def __init__(self, output=None, state=None, steps=None, token_usage=None, timing=None, messages=None):
+        # Handle deprecated 'messages' parameter
+        if messages is not None:
+            if steps is not None:
+                raise ValueError("Cannot specify both 'messages' and 'steps' parameters. Use 'steps' instead.")
+            warnings.warn(
+                "Parameter 'messages' is deprecated and will be removed in version 1.25. Please use 'steps' instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            steps = messages
+
+        # Initialize with dataclass fields
+        self.output = output
+        self.state = state
+        self.steps = steps
+        self.token_usage = token_usage
+        self.timing = timing
+
+    @property
+    def messages(self):
+        """Backward compatibility property that returns steps."""
+        warnings.warn(
+            "Parameter 'messages' is deprecated and will be removed in version 1.25. Please use 'steps' instead.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return self.steps
+
+    def dict(self):
+        return {
+            "output": self.output,
+            "state": self.state,
+            "steps": self.steps,
+            "token_usage": self.token_usage.dict() if self.token_usage is not None else None,
+            "timing": self.timing.dict(),
+        }
+
+
+StreamEvent: TypeAlias = Union[
+    ChatMessageStreamDelta,
+    ChatMessageToolCall,
+    ActionOutput,
+    ToolCall,
+    ToolOutput,
+    PlanningStep,
+    ActionStep,
+    FinalAnswerStep,
+]
+
+
+### Custom TreeAgent class, inherited from CodeAgent ###
+from smolagents import CodeAgent
+
+class TreeAgent(CodeAgent):
+
+    # 为了实现树状结构的agent，需要拆开_step_stream函数，以便在外部控制流程
+    # 这里应该只实现 agent_level
+    
+    
+    def _generate_model_output(self, memory_step: ActionStep) -> ActionStep:
+        memory_step.model_input_messages = self.write_memory_to_messages()
+        
+        input_messages = memory_step.model_input_messages
+        ### Generate model output ###
+        stop_sequences = ["Observation:", "Calling tools:"]
+        if self.code_block_tags[1] not in self.code_block_tags[0]:
+            # If the closing tag is contained in the opening tag, adding it as a stop sequence would cut short any code generation
+            stop_sequences.append(self.code_block_tags[1])
+        try:
+            additional_args: dict[str, Any] = {}
+            if self._use_structured_outputs_internally:
+                additional_args["response_format"] = CODEAGENT_RESPONSE_FORMAT
+            chat_message: ChatMessage = self.model.generate(
+                input_messages,
+                stop_sequences=stop_sequences,
+                **additional_args,
+            )
+            memory_step.model_output_message = chat_message
+            output_text = chat_message.content
+            self.logger.log_markdown(
+                content=output_text or "",
+                title="Output message of the LLM:",
+                level=LogLevel.DEBUG,
+            )
+
+            if not self._use_structured_outputs_internally:
+                # This adds the end code sequence (i.e. the closing code block tag) to the history.
+                # This will nudge subsequent LLM calls to finish with this end code sequence, thus efficiently stopping generation.
+                if output_text and not output_text.strip().endswith(self.code_block_tags[1]):
+                    output_text += self.code_block_tags[1]
+                    memory_step.model_output_message.content = output_text
+
+            memory_step.token_usage = chat_message.token_usage
+            memory_step.model_output = output_text
+        except Exception as e:
+            raise AgentGenerationError(f"Error in generating model output:\n{e}", self.logger) from e
+
+        return memory_step
+
+    def _parse_output(self, memory_step: ActionStep) -> ActionStep:
+        
+        ### Parse output ###
+        try:
+            if self._use_structured_outputs_internally:
+                code_action = json.loads(memory_step.model_output)["code"]
+                code_action = extract_code_from_text(code_action, self.code_block_tags) or code_action
+            else:
+                code_action = parse_code_blobs(memory_step.model_output, self.code_block_tags)
+            code_action = fix_final_answer_code(code_action)
+            memory_step.code_action = code_action
+        except Exception as e:
+            error_msg = f"Error in code parsing:\n{e}\nMake sure to provide correct code blobs."
+            raise AgentParsingError(error_msg, self.logger)
+
+        tool_call = ToolCall(
+            name="python_interpreter",
+            arguments=code_action,
+            id=f"call_{len(self.memory.steps)}",
+        )
+        memory_step.tool_calls = [tool_call]
+
+        return memory_step
+
+    def _find_sub_agent_calls(self, memory_step: ActionStep) -> bool:
+        """
+        use AST to find sub-agent calls in the code action
+        """
+        import ast
+
+        code_action = memory_step.code_action
+        try:
+            tree = ast.parse(code_action.strip())
+        except Exception:
+            return False
+        
+        known_sub_agents = set(self.managed_agents.keys())
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    called_name = node.func.id
+                    if called_name in known_sub_agents:
+                        return True
+
+        return False
+
+    def _execute_action(self, memory_step: ActionStep) -> Generator[ChatMessageStreamDelta | ToolCall | ToolOutput | ActionOutput]:
+        ### Execute action ###
+        self.logger.log_code(title="Executing parsed code:", content=memory_step.code_action, level=LogLevel.INFO)
+        try:
+            code_output = self.python_executor(memory_step.code_action)
+            execution_outputs_console = []
+            if len(code_output.logs) > 0:
+                execution_outputs_console += [
+                    Text("Execution logs:", style="bold"),
+                    Text(code_output.logs),
+                ]
+            observation = "Execution logs:\n" + code_output.logs
+        except Exception as e:
+            if hasattr(self.python_executor, "state") and "_print_outputs" in self.python_executor.state:
+                execution_logs = str(self.python_executor.state["_print_outputs"])
+                if len(execution_logs) > 0:
+                    execution_outputs_console = [
+                        Text("Execution logs:", style="bold"),
+                        Text(execution_logs),
+                    ]
+                    memory_step.observations = "Execution logs:\n" + execution_logs
+                    self.logger.log(Group(*execution_outputs_console), level=LogLevel.INFO)
+            error_msg = str(e)
+            if "Import of " in error_msg and " is not allowed" in error_msg:
+                self.logger.log(
+                    "[bold red]Warning to user: Code execution failed due to an unauthorized import - Consider passing said import under `additional_authorized_imports` when initializing your CodeAgent.",
+                    level=LogLevel.INFO,
+                )
+            raise AgentExecutionError(error_msg, self.logger)
+
+        truncated_output = truncate_content(str(code_output.output))
+        observation += "Last output from code snippet:\n" + truncated_output
+        memory_step.observations = observation
+
+        if not code_output.is_final_answer:
+            execution_outputs_console += [
+                Text(
+                    f"Out: {truncated_output}",
+                ),
+            ]
+        self.logger.log(Group(*execution_outputs_console), level=LogLevel.INFO)
+        memory_step.action_output = code_output.output
+        yield ActionOutput(output=code_output.output, is_final_answer=code_output.is_final_answer)
+
+    
+
+    def _step_stream(
+        self, memory_step: ActionStep
+    ) -> Generator[ChatMessageStreamDelta | ToolCall | ToolOutput | ActionOutput]:
+        """
+        Perform one step in the ReAct framework: the agent thinks, acts, and observes the result.
+        Yields ChatMessageStreamDelta during the run if streaming is enabled.
+        At the end, yields either None if the step is not final, or the final answer.
+        """
+        memory_messages = self.write_memory_to_messages()
+
+        input_messages = memory_messages.copy()
+        ### Generate model output ###
+        memory_step.model_input_messages = input_messages
+        stop_sequences = ["Observation:", "Calling tools:"]
+        if self.code_block_tags[1] not in self.code_block_tags[0]:
+            # If the closing tag is contained in the opening tag, adding it as a stop sequence would cut short any code generation
+            stop_sequences.append(self.code_block_tags[1])
+        try:
+            additional_args: dict[str, Any] = {}
+            if self._use_structured_outputs_internally:
+                additional_args["response_format"] = CODEAGENT_RESPONSE_FORMAT
+            if self.stream_outputs:
+                output_stream = self.model.generate_stream(
+                    input_messages,
+                    stop_sequences=stop_sequences,
+                    **additional_args,
+                )
+                chat_message_stream_deltas: list[ChatMessageStreamDelta] = []
+                with Live("", console=self.logger.console, vertical_overflow="visible") as live:
+                    for event in output_stream:
+                        chat_message_stream_deltas.append(event)
+                        live.update(
+                            Markdown(agglomerate_stream_deltas(chat_message_stream_deltas).render_as_markdown())
+                        )
+                        yield event
+                chat_message = agglomerate_stream_deltas(chat_message_stream_deltas)
+                memory_step.model_output_message = chat_message
+                output_text = chat_message.content
+            else:
+                chat_message: ChatMessage = self.model.generate(
+                    input_messages,
+                    stop_sequences=stop_sequences,
+                    **additional_args,
+                )
+                memory_step.model_output_message = chat_message
+                output_text = chat_message.content
+                self.logger.log_markdown(
+                    content=output_text or "",
+                    title="Output message of the LLM:",
+                    level=LogLevel.DEBUG,
+                )
+
+            if not self._use_structured_outputs_internally:
+                # This adds the end code sequence (i.e. the closing code block tag) to the history.
+                # This will nudge subsequent LLM calls to finish with this end code sequence, thus efficiently stopping generation.
+                if output_text and not output_text.strip().endswith(self.code_block_tags[1]):
+                    output_text += self.code_block_tags[1]
+                    memory_step.model_output_message.content = output_text
+
+            memory_step.token_usage = chat_message.token_usage
+            memory_step.model_output = output_text
+        except Exception as e:
+            raise AgentGenerationError(f"Error in generating model output:\n{e}", self.logger) from e
+
+        ### Parse output ###
+        try:
+            if self._use_structured_outputs_internally:
+                code_action = json.loads(output_text)["code"]
+                code_action = extract_code_from_text(code_action, self.code_block_tags) or code_action
+            else:
+                code_action = parse_code_blobs(output_text, self.code_block_tags)
+            code_action = fix_final_answer_code(code_action)
+            memory_step.code_action = code_action
+        except Exception as e:
+            error_msg = f"Error in code parsing:\n{e}\nMake sure to provide correct code blobs."
+            raise AgentParsingError(error_msg, self.logger)
+
+        tool_call = ToolCall(
+            name="python_interpreter",
+            arguments=code_action,
+            id=f"call_{len(self.memory.steps)}",
+        )
+        yield tool_call
+        memory_step.tool_calls = [tool_call]
+
+        ### Execute action ###
+        self.logger.log_code(title="Executing parsed code:", content=code_action, level=LogLevel.INFO)
+        try:
+            code_output = self.python_executor(code_action)
+            execution_outputs_console = []
+            if len(code_output.logs) > 0:
+                execution_outputs_console += [
+                    Text("Execution logs:", style="bold"),
+                    Text(code_output.logs),
+                ]
+            observation = "Execution logs:\n" + code_output.logs
+        except Exception as e:
+            if hasattr(self.python_executor, "state") and "_print_outputs" in self.python_executor.state:
+                execution_logs = str(self.python_executor.state["_print_outputs"])
+                if len(execution_logs) > 0:
+                    execution_outputs_console = [
+                        Text("Execution logs:", style="bold"),
+                        Text(execution_logs),
+                    ]
+                    memory_step.observations = "Execution logs:\n" + execution_logs
+                    self.logger.log(Group(*execution_outputs_console), level=LogLevel.INFO)
+            error_msg = str(e)
+            if "Import of " in error_msg and " is not allowed" in error_msg:
+                self.logger.log(
+                    "[bold red]Warning to user: Code execution failed due to an unauthorized import - Consider passing said import under `additional_authorized_imports` when initializing your CodeAgent.",
+                    level=LogLevel.INFO,
+                )
+            raise AgentExecutionError(error_msg, self.logger)
+
+        truncated_output = truncate_content(str(code_output.output))
+        observation += "Last output from code snippet:\n" + truncated_output
+        memory_step.observations = observation
+
+        if not code_output.is_final_answer:
+            execution_outputs_console += [
+                Text(
+                    f"Out: {truncated_output}",
+                ),
+            ]
+        self.logger.log(Group(*execution_outputs_console), level=LogLevel.INFO)
+        memory_step.action_output = code_output.output
+        yield ActionOutput(output=code_output.output, is_final_answer=code_output.is_final_answer)
+
+    def write_memory_to_messages(self, summary_mode: bool = False) -> list[ChatMessage]:
+        messages = self.memory.system_prompt.to_messages(summary_mode=summary_mode)
+        for step in self.memory.steps:
+            if isinstance(step, FinalAnswerStep):
+                continue
+            messages.extend(step.to_messages(summary_mode=summary_mode))
+        return messages
+    
+import smolagents.agents as _smol_agents_module
+setattr(_smol_agents_module, "TreeAgent", TreeAgent)
+
+async def training_rollout_async(
+        task: Any,
+        resources:  None,
+        rollout: Any,
+        temperature: float = 1.0,
+        enable_step_level_branching: bool = False,
+    ) -> Any:
+    triplets = []  
+    conversation_history = []  
+
+    model = LiteLLMModel(
+        model_id="deepseek/deepseek-chat",
+        api_key=os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("deepseek"),
+        api_base="https://api.deepseek.com",
+    )
+    def tools():
+        pass
+    sub_tool = tools()
+    sub_agent = TreeAgent(
+        tools= [],
+        model=model,
+        max_steps=6,
+        stream_outputs=True,
+        additional_authorized_imports= ["sympy"],
+        name = "sympy_agent",
+        description = "解决数学问题的专家,能使用 sympy 库进行精确的符号计算",
+    )
+    main_agent = TreeAgent(
+        tools= [],
+        model=model,
+        managed_agents=[sub_agent],
+        max_steps=2,
+        stream_outputs=True,
+        # instructions= "You are a helpful assistant that can call sub-agents to help you complete your tasks.",
+        
+    )  
+    agent_dict = main_agent.to_dict()
+
+    ### init ###
+    additional_args = None
+    main_agent.task = task
+    main_agent.memory.system_prompt = SystemPromptStep(system_prompt=main_agent.system_prompt)
+    if additional_args:
+            main_agent.state.update(additional_args)
+            main_agent.task += f"""
+You have been provided with these additional arguments, that you can access directly using the keys as variables:
+{str(additional_args)}."""
+    main_agent.memory.steps.append(TaskStep(task=main_agent.task))
+    main_agent.python_executor.send_variables(variables=main_agent.state)
+    main_agent.python_executor.send_tools({**main_agent.tools, **main_agent.managed_agents})
+    ### main loop ###
+    active_agents = [main_agent]
+    finished_agents: list[TreeAgent] = []
+    step_number = 1
+    max_step = main_agent.max_steps
+    while active_agents and step_number <= max_step:
+        next_agents: list[TreeAgent] = []
+        for agent in active_agents:
+            branch_agents = await _training_rollout_async_stream(
+                agent,
+                step_number,
+                agent_dict,
+                enable_step_level_branching=enable_step_level_branching,
+            )
+            for branch_agent in branch_agents:
+                if branch_agent.memory.steps and isinstance(branch_agent.memory.steps[-1], FinalAnswerStep):
+                    finished_agents.append(branch_agent)
+                else:
+                    next_agents.append(branch_agent)
+        active_agents = next_agents
+        step_number += 1
+
+    ### handle max steps reached ###
+    tasks = [
+    asyncio.to_thread(leftover._handle_max_steps_reached, task)
+    for leftover in active_agents
+    ]
+
+    results = await asyncio.gather(*tasks)
+
+    for leftover, final_output in zip(active_agents, results):
+        leftover.memory.steps.append(
+            FinalAnswerStep(handle_agent_output_types(final_output))
+        )
+        finished_agents.append(leftover)
+
+    
+    ### output ###
+    # now we just return the final action outputs of all finished agents
+    return finished_agents
+    
+    return Rollout(  
+        rollout_id=task.rollout_id,  
+        triplets=triplets,  
+        final_reward=final_reward  
+    )
+
+
+async def _training_rollout_async_stream(
+        agent: TreeAgent,
+        step_number: int,
+        agent_dict: dict[str, Any],
+        enable_step_level_branching: bool = False,
+    ) -> Any:
+    ### init ####
+    old_memory = agent.memory
+    old_state = agent.state
+
+    now_step = ActionStep(
+        step_number=step_number,
+        timing=Timing(start_time=time.time()),
+        observations_images=None,
+    )
+    now_step = agent._generate_model_output(now_step)
+    now_step = agent._parse_output(now_step)
+
+    branch_agents: list[TreeAgent] = [agent]
+
+    ### branching ###
+    if enable_step_level_branching or agent._find_sub_agent_calls(now_step):
+        cloned_agent = agent_copy(agent_dict, old_memory, old_state)
+        branch_agents.append(cloned_agent)
+
+    async def _run_branch(branch_agent: TreeAgent) -> list[StreamEvent]:
+        branch_step = copy.deepcopy(now_step)
+        final_action: ActionOutput | None = None
+        events: list[StreamEvent] = []
+
+        def _run_sync():
+            nonlocal final_action
+            for event in branch_agent._execute_action(branch_step):
+                events.append(event)
+                if isinstance(event, ActionOutput):
+                    final_action = event
+
+        try:
+            await asyncio.to_thread(_run_sync)
+        except AgentExecutionError as exc:
+            branch_step.error = exc
+        branch_agent._finalize_step(branch_step)
+        branch_agent.memory.steps.append(branch_step)
+        if final_action and final_action.is_final_answer:
+            if branch_agent.final_answer_checks:
+                branch_agent._validate_final_answer(final_action.output)
+            branch_step.is_final_answer = True
+            branch_agent.memory.steps.append(FinalAnswerStep(handle_agent_output_types(final_action.output)))
+        return events
+
+    branch_events = await asyncio.gather(
+        *(asyncio.create_task(_run_branch(branch_agent)) for branch_agent in branch_agents)
+    )
+
+    return branch_agents
+
+def agent_copy(agent_dict: dict[str, Any], memory, state) -> TreeAgent:
+    new_agent = TreeAgent.from_dict(agent_dict)
+    memo = {
+        id(step.error): step.error
+        for step in getattr(memory, "steps", [])
+        if getattr(step, "error", None) is not None
+    }
+    new_agent.memory = copy.deepcopy(memory,memo)
+    new_agent.state = copy.deepcopy(state)
+    new_agent.model.api_key=os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("deepseek")
+
+    new_agent.python_executor.send_variables(variables=new_agent.state)
+    new_agent.python_executor.send_tools({**new_agent.tools, **new_agent.managed_agents})
+
+    return new_agent
+    
+
+if __name__ == "__main__":
+
+    pass
