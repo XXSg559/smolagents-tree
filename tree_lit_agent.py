@@ -19,10 +19,10 @@ from datetime import datetime
 from agentlightning.litagent import LitAgent
 from agentlightning.types import (
     RolloutRawResult,
-    NamedResources,
     Rollout,
     Span,
 )
+from typing import Dict, Any
 
 from tree_agent import (
     training_rollout_async,
@@ -69,7 +69,7 @@ class TreeLitAgent(LitAgent):
     async def training_rollout_async(
         self,
         task: Any,
-        resources: NamedResources,
+        resources: Dict[str, Any],  # NamedResources = Dict[str, ResourceUnion]
         rollout: Rollout,
     ) -> RolloutRawResult:
         """
@@ -107,15 +107,19 @@ class TreeLitAgent(LitAgent):
         # 3. 转换所有分支为 Span 格式
         all_spans = []
 
+        # 兼容不同的 rollout 对象格式
+        rollout_id = getattr(rollout, 'rollout_id', getattr(rollout, 'uid', 'unknown'))
+        attempt_id = getattr(rollout, 'attempt_id', 0)
+
         for branch_idx, result in enumerate(results):
             # 每个分支有独立的 sequence_id
-            sequence_id = f"{rollout.uid}_{rollout.attempt_id}_{branch_idx}"
+            sequence_id = f"{rollout_id}_{attempt_id}_{branch_idx}"
 
             # 转换当前分支为 spans
             branch_spans = self._convert_to_spans(
                 result=result,
-                rollout_id=rollout.uid,
-                attempt_id=rollout.attempt_id,
+                rollout_id=rollout_id,
+                attempt_id=attempt_id,
                 sequence_id=sequence_id,
                 branch_index=branch_idx,
             )
@@ -309,9 +313,15 @@ class TreeLitAgent(LitAgent):
         Returns:
             LLM call span
         """
+        import json
+
         metadata = triplet.get("metadata", {})
         prompt = triplet.get("prompt", {})
         response = triplet.get("response", {})
+
+        # 将 messages 转换为 JSON 字符串（Span attributes 只接受基本类型）
+        messages = prompt.get("messages", [])
+        messages_json = json.dumps([self._message_to_dict(msg) for msg in messages])
 
         # LLM span 的属性
         attributes = {
@@ -330,8 +340,8 @@ class TreeLitAgent(LitAgent):
             "prompt_token_ids": prompt.get("token_ids", []),
             "response_token_ids": response.get("token_ids", []),
 
-            # Messages (用于调试)
-            "messages": prompt.get("messages", []),
+            # Messages (序列化为 JSON 字符串)
+            "messages": messages_json,
             "response_content": response.get("content", ""),
         }
 
@@ -357,6 +367,38 @@ class TreeLitAgent(LitAgent):
         """生成唯一的 span ID"""
         return str(uuid.uuid4())
 
+    def _message_to_dict(self, message) -> dict:
+        """
+        将 ChatMessage 对象转换为字典（可序列化）
+
+        使用 smolagents 标准的转换方法
+        """
+        if isinstance(message, dict):
+            return message
+
+        # smolagents 的 ChatMessage 对象通常有 to_dict() 或类似方法
+        if hasattr(message, 'to_dict'):
+            return message.to_dict()
+
+        # 如果没有 to_dict()，手动提取属性
+        result = {}
+        if hasattr(message, 'role'):
+            # MessageRole enum 需要转换为字符串
+            role = message.role
+            result['role'] = role.value if hasattr(role, 'value') else str(role)
+
+        if hasattr(message, 'content'):
+            result['content'] = message.content
+
+        # 保留其他可能的属性（如 name, tool_calls 等）
+        for attr in ['name', 'tool_calls', 'tool_call_id']:
+            if hasattr(message, attr):
+                val = getattr(message, attr)
+                if val is not None:
+                    result[attr] = val
+
+        return result
+
 
 # =============================================================================
 # 辅助函数
@@ -365,7 +407,7 @@ class TreeLitAgent(LitAgent):
 async def example_usage():
     """示例: 如何使用 TreeLitAgent"""
     from agentlightning import Trainer
-    from agentlightning.types import Task, NamedResources, Rollout
+    from agentlightning.types import Task, Rollout
 
     # 1. 创建 TreeLitAgent
     agent = TreeLitAgent(
@@ -387,15 +429,20 @@ async def example_usage():
         ]
     )
 
-    # 3. 创建资源
-    resources = NamedResources()
+    # 3. 创建资源 (NamedResources 就是 Dict[str, ResourceUnion])
+    resources = {}
 
     # 4. 手动调用 rollout (不使用 Trainer)
-    rollout = Rollout(
-        uid="test_rollout_1",
-        attempt_id=0,
-        sequence_id="test_rollout_1_0_0",
-    )
+    # Mock rollout 对象
+    class MockRollout:
+        def __init__(self):
+            self.rollout_id = "test_rollout_1"
+            self.input = task.dataset[0]
+            self.start_time = datetime.now().timestamp()
+            self.attempt_id = 0
+            self.sequence_id = 0
+
+    rollout = MockRollout()
 
     spans = await agent.training_rollout_async(
         task=task.dataset[0],
