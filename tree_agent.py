@@ -349,6 +349,25 @@ class TreeAgent(CodeAgent):
 
         return False
 
+    def _has_final_answer_call(self, memory_step: ActionStep) -> bool:
+        """
+        use AST to detect if code contains final_answer() function call
+        """
+        import ast
+
+        code_action = memory_step.code_action
+        try:
+            tree = ast.parse(code_action.strip())
+        except Exception:
+            return False
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id == "final_answer":
+                    return True
+
+        return False
+
     def _execute_action(self, memory_step: ActionStep) -> Generator[ChatMessageStreamDelta | ToolCall | ToolOutput | ActionOutput]:
         ### Execute action ###
         self.logger.log_code(title="Executing parsed code:", content=memory_step.code_action, level=LogLevel.INFO)
@@ -531,6 +550,70 @@ class TreeAgent(CodeAgent):
             messages.extend(step.to_messages(summary_mode=summary_mode))
         return messages
     
+    @classmethod
+    def from_dict(cls, agent_dict: dict[str, Any], **kwargs) -> "MultiStepAgent":
+        """Create agent from a dictionary representation.
+
+        Args:
+            agent_dict (`dict[str, Any]`): Dictionary representation of the agent.
+            **kwargs: Additional keyword arguments that will override agent_dict values.
+
+        Returns:
+            `MultiStepAgent`: Instance of the agent class.
+        """
+
+        ### CodeAgent-specific loading ###
+
+        # Add CodeAgent-specific parameters to kwargs
+        code_agent_kwargs = {
+            "additional_authorized_imports": agent_dict.get("authorized_imports"),
+            "executor_type": agent_dict.get("executor_type"),
+            "executor_kwargs": agent_dict.get("executor_kwargs"),
+            "max_print_outputs_length": agent_dict.get("max_print_outputs_length"),
+            "code_block_tags": agent_dict.get("code_block_tags"),
+        }
+        # Filter out None values
+        code_agent_kwargs = {k: v for k, v in code_agent_kwargs.items() if v is not None}
+        # Update with any additional kwargs
+        code_agent_kwargs.update(kwargs)
+        # Call the parent class's from_dict method
+        
+        ### MultiStepAgent-specific loading ###
+
+        # Load model
+        model_info = agent_dict["model"]
+        model_class = getattr(importlib.import_module("smolagents.models"), model_info["class"])
+        model = model_class.from_dict(model_info["data"])
+        # Load tools
+        tools = []
+        for tool_info in agent_dict["tools"]:
+            tools.append(Tool.from_code(tool_info["code"]))
+        # Load managed agents
+        managed_agents = []
+        for managed_agent_dict in agent_dict["managed_agents"]:
+            agent_class = getattr(importlib.import_module("smolagents.agents"), managed_agent_dict["class"])
+            managed_agent = agent_class.from_dict(managed_agent_dict)
+            managed_agents.append(managed_agent)
+        # Extract base agent parameters
+        agent_args = {
+            "model": model,
+            "tools": tools,
+            "managed_agents": managed_agents,
+            "prompt_templates": agent_dict.get("prompt_templates"),
+            "max_steps": agent_dict.get("max_steps"),
+            "verbosity_level": agent_dict.get("verbosity_level"),
+            "planning_interval": agent_dict.get("planning_interval"),
+            "name": agent_dict.get("name"),
+            "description": agent_dict.get("description"),
+        }
+        # Filter out None values to use defaults from __init__
+        agent_args = {k: v for k, v in agent_args.items() if v is not None}
+        # Update with any additional kwargs
+        agent_args.update(code_agent_kwargs)
+        agent_args.update(kwargs)
+        # Create agent instance
+        return cls(**agent_args)
+    
 import smolagents.agents as _smol_agents_module
 setattr(_smol_agents_module, "TreeAgent", TreeAgent)
 
@@ -549,17 +632,16 @@ async def training_rollout_async(
         api_key=os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("deepseek"),
         api_base="https://api.deepseek.com",
     )
-    def tools():
-        pass
-    sub_tool = tools()
+
     sub_agent = TreeAgent(
         tools= [],
         model=model,
-        max_steps=6,
+        max_steps=3,
         stream_outputs=True,
         additional_authorized_imports= ["sympy"],
         name = "sympy_agent",
-        description = "解决数学问题的专家,能使用 sympy 库进行精确的符号计算",
+        description = "能使用 sympy 库进行精确的符号计算，调用它来解决数学计算相关的子问题",
+        instuctions="快速完成数学计算相关的子任务"
     )
     main_agent = TreeAgent(
         tools= [],
@@ -567,11 +649,13 @@ async def training_rollout_async(
         managed_agents=[sub_agent],
         max_steps=2,
         stream_outputs=True,
-        # instructions= "You are a helpful assistant that can call sub-agents to help you complete your tasks.",
-        
+        instructions= "你作为planner,将问题拆分成子步骤,对于细粒度问题分配给子代理来解决",
     )  
     agent_dict = main_agent.to_dict()
 
+    # print(agent_dict)
+    # clone = agent_copy(main_agent.model, agent_dict, main_agent.memory, main_agent.state)
+    # assert agent_dict is None
     ### init ###
     additional_args = None
     main_agent.task = task
@@ -607,9 +691,17 @@ You have been provided with these additional arguments, that you can access dire
         step_number += 1
 
     ### handle max steps reached ###
-    # 对于超时的 agents，不需要追加 FinalAnswerStep 到 memory
+    # 对于超时的 agents，调用 _handle_max_steps_reached 生成最终答案
     for leftover in active_agents:
         leftover._handle_max_steps_reached(task)
+        # 标记最后一步为最终答案
+        if leftover.memory.steps:
+            last_step = leftover.memory.steps[-1]
+            last_step.is_final_answer = True
+            # 将 action_output 也放到 observations 中,以便在 to_messages() 时显示
+            if last_step.action_output and not last_step.observations:
+                last_step.observations = str(last_step.action_output)
+        
         finished_agents.append(leftover)
     
     ### output ###
@@ -644,7 +736,9 @@ async def _training_rollout_async_stream(
     branch_agents: list[TreeAgent] = [agent]
 
     ### branching ###
-    if enable_step_level_branching or agent._find_sub_agent_calls(now_step):
+    # 如果代码中包含 final_answer() 调用,说明这是最终答案,不需要分支
+    has_final_answer = agent._has_final_answer_call(now_step)
+    if not has_final_answer and (enable_step_level_branching or agent._find_sub_agent_calls(now_step)):
         cloned_agent = agent_copy(agent.model, agent_dict, old_memory, old_state)
         branch_agents.append(cloned_agent)
 
@@ -685,13 +779,31 @@ async def _training_rollout_async_stream(
     return [(agent, is_final) for agent, (_, is_final) in zip(branch_agents, branch_results)]
 
 def agent_copy(original_model, original_dict: dict[str, Any], memory, state) -> TreeAgent:
+    # 检查序列化的数据
+    print("=== Checking serialized data ===")
+    for ma_dict in original_dict.get("managed_agents", []):
+        print(f"Sub-agent '{ma_dict['name']}' authorized_imports in dict:")
+        print(f"  {ma_dict.get('authorized_imports')}")
+    
     # 通过 from_dict 创建新实例
     new_agent = TreeAgent.from_dict(original_dict)
     
+    # 检查恢复后的数据
+    print("\n=== Checking restored agent ===")
+    for name, sub_agent in new_agent.managed_agents.items():
+        print(f"Sub-agent '{name}' authorized_imports after restore:")
+        print(f"  {sub_agent.authorized_imports}")
+        print(f"  Has 'sympy': {'sympy' in sub_agent.authorized_imports}")
+    
     # 直接复用原 agent 的 model 对象，避免重新初始化和 API key 问题
     new_agent.model = original_model
-    for sub in new_agent.managed_agents.values():
-        sub.model = original_model
+    
+    # 递归复用子代理的 model，并确保它们的 python_executor 正确配置
+    for sub_name, sub_agent in new_agent.managed_agents.items():
+        sub_agent.model.api_key = original_model.api_key
+        # 重新创建子代理的 python_executor，确保 additional_authorized_imports 生效
+        # sub_agent.python_executor = sub_agent.create_python_executor()
+    
     # 深拷贝 memory 和 state，避免引用污染
     memo = {
         id(step.error): step.error
@@ -704,9 +816,29 @@ def agent_copy(original_model, original_dict: dict[str, Any], memory, state) -> 
     # 同步执行器状态
     new_agent.python_executor.send_variables(variables=new_agent.state)
     new_agent.python_executor.send_tools({**new_agent.tools, **new_agent.managed_agents})
-
+    
+    test_authorized_imports(new_agent)
+    
     return new_agent
     
+def test_authorized_imports(agent):
+    print("=== Testing authorized_imports propagation ===\n")
+    
+    # 检查根 agent
+    root_agent = agent
+    print(f"Root agent authorized_imports: {root_agent.authorized_imports}")
+    
+    # 检查子代理
+    for name, sub_agent in root_agent.managed_agents.items():
+        print(f"\nSub-agent '{name}':")
+        print(f"  - authorized_imports: {sub_agent.authorized_imports}")
+        print(f"  - Has 'sympy': {'sympy' in sub_agent.authorized_imports}")
+        
+        # 断言检查
+        assert 'sympy' in sub_agent.authorized_imports, \
+            f"❌ Sub-agent '{name}' missing 'sympy' in authorized_imports!"
+    
+    print("\n✅ All assertions passed!")
 
 if __name__ == "__main__":
 
