@@ -1106,12 +1106,28 @@ def print_triplets_summary(triplets: list):
         step_num = metadata.get('step_number', '?')
         is_sub = metadata.get('is_sub_agent', False)
 
-        prompt_tokens = len(t.get('prompt', {}).get('token_ids', []))
-        response_tokens = len(t.get('response', {}).get('token_ids', []))
+        # 获取 token_ids 数量
+        prompt_token_ids = t.get('prompt', {}).get('token_ids', [])
+        response_token_ids = t.get('response', {}).get('token_ids', [])
+        prompt_tokens = len(prompt_token_ids) if prompt_token_ids else 0
+        response_tokens = len(response_token_ids) if response_token_ids else 0
+
+        # 获取 messages 数量和 response 长度
+        prompt_messages = t.get('prompt', {}).get('messages', [])
+        response_content = t.get('response', {}).get('content', '')
+
+        num_messages = len(prompt_messages) if isinstance(prompt_messages, list) else 0
+        response_len = len(str(response_content)) if response_content else 0
 
         prefix = "  └─" if is_sub else "├─"
         print(f"{prefix} [{idx}] {agent_name} (step {step_num})")
-        print(f"     Tokens: {prompt_tokens} prompt + {response_tokens} response")
+
+        # 根据是否有 token_ids 显示不同信息
+        if prompt_tokens > 0 or response_tokens > 0:
+            print(f"     Messages: {num_messages} | Response: {response_len} chars | Tokens: {prompt_tokens} + {response_tokens}")
+        else:
+            # API 不支持 token_ids,只显示 messages 和字符数
+            print(f"     Messages: {num_messages} | Response: {response_len} chars")
 
         if metadata.get('has_error'):
             print("     ⚠️ Has error")
