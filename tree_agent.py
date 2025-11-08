@@ -836,9 +836,20 @@ async def _training_rollout_async_stream(
                         except Exception:
                             token_info = messages
 
+                    # Create memo to avoid deepcopy issues with AgentError objects
+                    memo = {
+                        id(step.error): step.error
+                        for step in new_steps
+                        if getattr(step, "error", None) is not None
+                    }
+                    # Also add errors from full memory
+                    for step in sub_agent.memory.steps:
+                        if getattr(step, "error", None) is not None:
+                            memo[id(step.error)] = step.error
+
                     branch_agent._sub_agent_memories[step_number][name] = {
-                        'steps': copy.deepcopy(new_steps),
-                        'full_memory': copy.deepcopy(sub_agent.memory),
+                        'steps': copy.deepcopy(new_steps, memo),
+                        'full_memory': copy.deepcopy(sub_agent.memory, memo),
                         'messages': messages,
                         'token_info': token_info,
                     }
