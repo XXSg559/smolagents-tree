@@ -260,8 +260,13 @@ class TreeAgent(CodeAgent):
 
     # 为了实现树状结构的agent，需要拆开_step_stream函数，以便在外部控制流程
     # 这里应该只实现 agent_level
-    
-    
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # 用于存储每个 step 的 sub agent memories
+        # 格式: {step_number: {agent_name: {"memory": AgentMemory, "messages": list, "steps": list}}}
+        self._sub_agent_memories = {}
+
     def _generate_model_output(self, memory_step: ActionStep) -> ActionStep:
         memory_step.model_input_messages = self.write_memory_to_messages()
         
@@ -282,6 +287,20 @@ class TreeAgent(CodeAgent):
             )
             memory_step.model_output_message = chat_message
             output_text = chat_message.content
+
+            # 捕获 token_ids (如果模型返回了)
+            if hasattr(chat_message, 'prompt_token_ids'):
+                memory_step.prompt_token_ids = chat_message.prompt_token_ids
+            if hasattr(chat_message, 'response_token_ids'):
+                memory_step.response_token_ids = chat_message.response_token_ids
+            elif hasattr(chat_message, 'token_ids'):
+                memory_step.response_token_ids = chat_message.token_ids
+            # 尝试从 choices 中提取 (vLLM 格式)
+            elif hasattr(chat_message, 'choices') and chat_message.choices:
+                choice = chat_message.choices[0] if isinstance(chat_message.choices, list) else chat_message.choices
+                if hasattr(choice, 'token_ids'):
+                    memory_step.response_token_ids = choice.token_ids
+
             self.logger.log_markdown(
                 content=output_text or "",
                 title="Output message of the LLM:",
@@ -641,7 +660,7 @@ async def training_rollout_async(
         additional_authorized_imports= ["sympy"],
         name = "sympy_agent",
         description = "能使用 sympy 库进行精确的符号计算，调用它来解决数学计算相关的子问题",
-        instuctions="快速完成数学计算相关的子任务"
+        instructions="快速完成数学计算相关的子任务"
     )
     main_agent = TreeAgent(
         tools= [],
@@ -705,14 +724,38 @@ You have been provided with these additional arguments, that you can access dire
         finished_agents.append(leftover)
     
     ### output ###
-    # now we just return the final action outputs of all finished agents
-    return finished_agents
-    
-    return Rollout(  
-        rollout_id=task.rollout_id,  
-        triplets=triplets,  
-        final_reward=final_reward  
-    )
+    # 为每个 finished agent 构建完整的轨迹数据
+    all_results = []
+
+    for idx, agent in enumerate(finished_agents):
+        # 1. 构建 triplets (包含主 agent 和 sub agents)
+        triplets = build_triplets_from_agent(agent)
+
+        # 2. 计算 final_reward (从最后一步的输出)
+        final_reward = 0.0
+        if agent.memory.steps:
+            last_step = agent.memory.steps[-1]
+            if hasattr(last_step, 'action_output') and last_step.action_output:
+                # 简单评估: 有输出就给 1.0，后续可以改进
+                final_reward = 1.0
+
+        # 3. 构建结果字典 (兼容 Agent-Lightning 格式)
+        result = {
+            "agent": agent,  # 保留 agent 对象用于调试
+            "triplets": triplets,
+            "final_reward": final_reward,
+            "metadata": {
+                "branch_index": idx,
+                "total_branches": len(finished_agents),
+                "has_sub_agents": len(agent._sub_agent_memories) > 0,
+                "sub_agent_calls": list(agent._sub_agent_memories.keys()),
+                "total_steps": len(agent.memory.steps)
+            }
+        }
+        all_results.append(result)
+
+    # 返回所有分支的结果 (或返回第一个)
+    return all_results
 
 
 async def _training_rollout_async_stream(
@@ -738,7 +781,15 @@ async def _training_rollout_async_stream(
     ### branching ###
     # 如果代码中包含 final_answer() 调用,说明这是最终答案,不需要分支
     has_final_answer = agent._has_final_answer_call(now_step)
-    if not has_final_answer and (enable_step_level_branching or agent._find_sub_agent_calls(now_step)):
+    has_sub_call = agent._find_sub_agent_calls(now_step)
+
+    # 如果有 sub agent 调用,保存调用前的 memory 状态
+    before_sub_memories = {}
+    if has_sub_call and agent.managed_agents:
+        for name, sub_agent in agent.managed_agents.items():
+            before_sub_memories[name] = len(sub_agent.memory.steps)
+
+    if not has_final_answer and (enable_step_level_branching or has_sub_call):
         cloned_agent = agent_copy(agent.model, agent_dict, old_memory, old_state)
         branch_agents.append(cloned_agent)
 
@@ -759,17 +810,46 @@ async def _training_rollout_async_stream(
             await asyncio.to_thread(_run_sync)
         except AgentExecutionError as exc:
             branch_step.error = exc
-        
+
         branch_agent._finalize_step(branch_step)
         branch_agent.memory.steps.append(branch_step)
-        
+
+        # 执行完毕后,如果有 sub agent 调用,捕获新增的 memory
+        if has_sub_call and branch_agent.managed_agents:
+            if step_number not in branch_agent._sub_agent_memories:
+                branch_agent._sub_agent_memories[step_number] = {}
+
+            for name, sub_agent in branch_agent.managed_agents.items():
+                before_len = before_sub_memories.get(name, 0)
+                new_steps = sub_agent.memory.steps[before_len:]
+
+                if new_steps:
+                    # 保存完整轨迹
+                    messages = sub_agent.write_memory_to_messages()
+
+                    # 准备 token_ids (如果模型支持)
+                    token_info = None
+                    if hasattr(sub_agent.model, '_prepare_completion_kwargs'):
+                        try:
+                            prepared = sub_agent.model._prepare_completion_kwargs(messages)
+                            token_info = prepared.get("messages", messages)
+                        except Exception:
+                            token_info = messages
+
+                    branch_agent._sub_agent_memories[step_number][name] = {
+                        'steps': copy.deepcopy(new_steps),
+                        'full_memory': copy.deepcopy(sub_agent.memory),
+                        'messages': messages,
+                        'token_info': token_info,
+                    }
+
         # 标记是否为最终答案，但不追加 FinalAnswerStep
         if final_action and final_action.is_final_answer:
             if branch_agent.final_answer_checks:
                 branch_agent._validate_final_answer(final_action.output)
             branch_step.is_final_answer = True
             is_final = True
-        
+
         return events, is_final
 
     branch_results = await asyncio.gather(
@@ -777,6 +857,101 @@ async def _training_rollout_async_stream(
     )
 
     return [(agent, is_final) for agent, (_, is_final) in zip(branch_agents, branch_results)]
+
+def build_triplets_from_agent(agent: TreeAgent) -> list:
+    """
+    从 agent 的 memory 和 sub_agent_memories 构建 Triplet 序列
+
+    返回格式适配 Agent-Lightning:
+    - 每个 Triplet 包含 prompt, response, reward
+    - prompt/response 是字典，包含 token_ids (如果可用)
+
+    Args:
+        agent: TreeAgent 实例
+
+    Returns:
+        List of triplet dictionaries (not Pydantic models, for flexibility)
+    """
+    triplets = []
+
+    # 遍历主 agent 的每个 step
+    for step in agent.memory.steps:
+        if not isinstance(step, ActionStep):
+            continue
+
+        step_num = step.step_number
+
+        # 1. 构建主 agent 的 triplet
+        if step.model_input_messages and step.model_output_message:
+            # 提取 token_ids (如果有)
+            prompt_token_ids = getattr(step, 'prompt_token_ids', [])
+            response_token_ids = getattr(step, 'response_token_ids', [])
+
+            # 也可以从 model_output_message 中提取
+            if not response_token_ids and hasattr(step.model_output_message, 'token_ids'):
+                response_token_ids = step.model_output_message.token_ids
+
+            # 构建 prompt (包含历史对话到当前 step)
+            messages_until_step = step.model_input_messages
+
+            triplet = {
+                "prompt": {
+                    "messages": messages_until_step,
+                    "token_ids": prompt_token_ids if isinstance(prompt_token_ids, list) else []
+                },
+                "response": {
+                    "content": step.model_output,
+                    "token_ids": response_token_ids if isinstance(response_token_ids, list) else []
+                },
+                "reward": None,  # 后续设置
+                "metadata": {
+                    "agent_name": agent.name or "main_agent",
+                    "step_number": step_num,
+                    "is_final": getattr(step, 'is_final_answer', False),
+                    "has_error": step.error is not None
+                }
+            }
+            triplets.append(triplet)
+
+        # 2. 添加 sub agent 的 triplets (如果这一步调用了 sub agent)
+        if step_num in agent._sub_agent_memories:
+            for sub_name, sub_data in agent._sub_agent_memories[step_num].items():
+                sub_steps = sub_data['steps']
+
+                for sub_step in sub_steps:
+                    if not isinstance(sub_step, ActionStep):
+                        continue
+
+                    if sub_step.model_input_messages and sub_step.model_output_message:
+                        # 提取 sub agent 的 token_ids
+                        sub_prompt_token_ids = getattr(sub_step, 'prompt_token_ids', [])
+                        sub_response_token_ids = getattr(sub_step, 'response_token_ids', [])
+
+                        if not sub_response_token_ids and hasattr(sub_step.model_output_message, 'token_ids'):
+                            sub_response_token_ids = sub_step.model_output_message.token_ids
+
+                        sub_triplet = {
+                            "prompt": {
+                                "messages": sub_step.model_input_messages,
+                                "token_ids": sub_prompt_token_ids if isinstance(sub_prompt_token_ids, list) else []
+                            },
+                            "response": {
+                                "content": sub_step.model_output,
+                                "token_ids": sub_response_token_ids if isinstance(sub_response_token_ids, list) else []
+                            },
+                            "reward": None,
+                            "metadata": {
+                                "agent_name": sub_name,
+                                "parent_agent": agent.name or "main_agent",
+                                "parent_step": step_num,
+                                "step_number": sub_step.step_number,
+                                "is_sub_agent": True,
+                                "has_error": sub_step.error is not None
+                            }
+                        }
+                        triplets.append(sub_triplet)
+
+    return triplets
 
 def agent_copy(original_model, original_dict: dict[str, Any], memory, state) -> TreeAgent:
     # 检查序列化的数据
@@ -839,6 +1014,96 @@ def test_authorized_imports(agent):
             f"❌ Sub-agent '{name}' missing 'sympy' in authorized_imports!"
     
     print("\n✅ All assertions passed!")
+
+def evaluate_final_answer(answer: Any, task: str) -> float:
+    """
+    评估最终答案的质量，返回 reward
+
+    可以根据任务类型实现不同的评估逻辑:
+    - 数学题: 检查答案正确性
+    - 代码: 运行测试用例
+    - 通用: 使用 LLM 评估
+
+    Args:
+        answer: 最终答案
+        task: 原始任务
+
+    Returns:
+        float: reward 分数 (0.0 到 1.0)
+    """
+    # 简单实现: 返回固定 reward，后续可扩展
+    if answer is None:
+        return 0.0
+    return 1.0
+
+def print_agent_trajectory(agent: TreeAgent, verbose: bool = True):
+    """
+    打印 agent 的完整轨迹（包括 sub agents）
+
+    Args:
+        agent: TreeAgent 实例
+        verbose: 是否打印详细信息
+    """
+    print(f"\n{'='*60}")
+    print(f"Agent Trajectory: {agent.name or 'main'}")
+    print(f"{'='*60}\n")
+
+    # 打印主 agent 的 steps
+    print(f"Main Agent Steps ({len(agent.memory.steps)} total):")
+    for idx, step in enumerate(agent.memory.steps):
+        step_type = type(step).__name__
+        step_num = getattr(step, 'step_number', idx)
+        print(f"  Step {step_num}: {step_type}")
+
+        if verbose and isinstance(step, ActionStep):
+            if hasattr(step, 'code_action') and step.code_action:
+                code_preview = step.code_action[:100].replace('\n', ' ')
+                print(f"    Code: {code_preview}...")
+            if hasattr(step, 'action_output') and step.action_output:
+                output_preview = str(step.action_output)[:100]
+                print(f"    Output: {output_preview}...")
+
+    # 打印 sub agent 调用
+    if agent._sub_agent_memories:
+        print(f"\n{'='*60}")
+        print(f"Sub Agent Calls ({len(agent._sub_agent_memories)} total):")
+        print(f"{'='*60}\n")
+
+        for step_num, subs in agent._sub_agent_memories.items():
+            print(f"At Main Step {step_num}:")
+            for name, data in subs.items():
+                print(f"  ├─ {name}: {len(data['steps'])} steps")
+                if verbose:
+                    for sub_step in data['steps']:
+                        if isinstance(sub_step, ActionStep):
+                            print(f"  │  Step {sub_step.step_number}: {type(sub_step).__name__}")
+
+def print_triplets_summary(triplets: list):
+    """
+    打印 triplets 的摘要信息
+
+    Args:
+        triplets: triplet 字典列表
+    """
+    print(f"\n{'='*60}")
+    print(f"Triplets Summary ({len(triplets)} total)")
+    print(f"{'='*60}\n")
+
+    for idx, t in enumerate(triplets):
+        metadata = t.get('metadata', {})
+        agent_name = metadata.get('agent_name', 'unknown')
+        step_num = metadata.get('step_number', '?')
+        is_sub = metadata.get('is_sub_agent', False)
+
+        prompt_tokens = len(t.get('prompt', {}).get('token_ids', []))
+        response_tokens = len(t.get('response', {}).get('token_ids', []))
+
+        prefix = "  └─" if is_sub else "├─"
+        print(f"{prefix} [{idx}] {agent_name} (step {step_num})")
+        print(f"     Tokens: {prompt_tokens} prompt + {response_tokens} response")
+
+        if metadata.get('has_error'):
+            print("     ⚠️ Has error")
 
 if __name__ == "__main__":
 
