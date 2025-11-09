@@ -12,7 +12,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from logging import getLogger
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Type, TypeAlias, TypedDict, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Type, TypeAlias, TypedDict, Union
+import uuid
 
 import yaml
 from huggingface_hub import create_repo, metadata_update, snapshot_download, upload_folder
@@ -266,6 +267,11 @@ class TreeAgent(CodeAgent):
         # 用于存储每个 step 的 sub agent memories
         # 格式: {step_number: {agent_name: {"memory": AgentMemory, "messages": list, "steps": list}}}
         self._sub_agent_memories = {}
+
+        # 树结构追踪: 父子关系
+        self._parent_agent: Optional['TreeAgent'] = None  # 父 agent (分支来源)
+        self._branch_point_step: Optional[int] = None     # 从父 agent 的哪个 step 分支出来的
+        self._agent_id: str = str(uuid.uuid4())           # 唯一标识
 
     def _generate_model_output(self, memory_step: ActionStep) -> ActionStep:
         memory_step.model_input_messages = self.write_memory_to_messages()
@@ -692,6 +698,7 @@ You have been provided with these additional arguments, that you can access dire
     finished_agents: list[TreeAgent] = []
     step_number = 1
     max_step = main_agent.max_steps
+    tree_node_counter = [0]  # 使用 list 以便在嵌套函数中修改
     while active_agents and step_number <= max_step:
         next_agents: list[TreeAgent] = []
         for agent in active_agents:
@@ -699,6 +706,7 @@ You have been provided with these additional arguments, that you can access dire
                 agent,
                 step_number,
                 agent_dict,
+                tree_node_counter=tree_node_counter,
                 enable_step_level_branching=enable_step_level_branching,
             )
             for branch_agent, is_final in branch_results:
@@ -767,6 +775,7 @@ async def _training_rollout_async_stream(
         agent: TreeAgent,
         step_number: int,
         agent_dict: dict[str, Any],
+        tree_node_counter: list[int],
         enable_step_level_branching: bool = False,
     ) -> Any:
     ### init ####
@@ -778,6 +787,10 @@ async def _training_rollout_async_stream(
         timing=Timing(start_time=time.time()),
         observations_images=None,
     )
+    # 为这个新生成的 step 分配 tree_node_id
+    now_step.tree_node_id = tree_node_counter[0]
+    tree_node_counter[0] += 1
+
     now_step = agent._generate_model_output(now_step)
     now_step = agent._parse_output(now_step)
 
@@ -796,6 +809,9 @@ async def _training_rollout_async_stream(
 
     if not has_final_answer and (enable_step_level_branching or has_sub_call):
         cloned_agent = agent_copy(agent.model, agent_dict, old_memory, old_state)
+        # 设置父子关系
+        cloned_agent._parent_agent = agent
+        cloned_agent._branch_point_step = step_number
         branch_agents.append(cloned_agent)
 
     async def _run_branch(branch_agent: TreeAgent) -> tuple[list[StreamEvent], bool]:
@@ -1142,84 +1158,123 @@ def print_triplets_summary(triplets: list):
 
 def identify_shared_nodes(all_results: List[dict]) -> Dict[int, List[int]]:
     """
-    识别哪些 step 在多条路径中共享
+    基于 tree_node_id 识别共享节点
+
+    策略:
+    1. 遍历所有分支的所有 steps
+    2. 记录每个 tree_node_id 出现在哪些分支中
+    3. 返回被多个分支共享的节点
 
     Args:
         all_results: 所有分支的结果列表
 
     Returns:
-        {step_index: [branch_0, branch_1, ...]}
-        表示每个 step 被哪些分支共享
+        {tree_node_id: [branch_0, branch_1, ...]}
+        表示每个树节点被哪些分支共享
     """
     if not all_results:
         return {}
 
+    # 记录每个 tree_node_id 出现在哪些分支中
+    node_to_branches = {}  # {tree_node_id: [branch_0, branch_1, ...]}
+
+    for branch_idx, result in enumerate(all_results):
+        agent = result["agent"]
+
+        # 遍历该分支的所有 steps
+        for step in agent.memory.steps:
+            # 跳过没有 tree_node_id 的 step（如 TaskStep）
+            if not hasattr(step, 'tree_node_id'):
+                continue
+
+            tree_node_id = step.tree_node_id
+
+            if tree_node_id not in node_to_branches:
+                node_to_branches[tree_node_id] = []
+
+            node_to_branches[tree_node_id].append(branch_idx)
+
+    # 只保留被多个分支共享的节点
     shared_map = {}
+    for tree_node_id, branches in node_to_branches.items():
+        # 去重（同一个分支可能多次引用同一个节点，虽然这不应该发生）
+        unique_branches = list(set(branches))
 
-    # 找到最小路径长度
-    min_steps = min(len(r["agent"].memory.steps) for r in all_results)
-
-    # 遍历每个 step 位置
-    for step_idx in range(min_steps):
-        # 收集在这个位置有 step 的分支
-        branches_with_step = []
-
-        for branch_idx, result in enumerate(all_results):
-            if step_idx < len(result["agent"].memory.steps):
-                branches_with_step.append(branch_idx)
-
-        # 如果多个分支共享这个位置,记录下来
-        if len(branches_with_step) > 1:
-            shared_map[step_idx] = branches_with_step
+        if len(unique_branches) > 1:
+            shared_map[tree_node_id] = unique_branches
 
     return shared_map
 
-
 def backpropagate_tree_rewards(all_results: List[dict], shared_map: Dict[int, List[int]]):
     """
-    跨路径回传 reward
+    基于 tree_node_id 回传 reward
 
     策略:
-    - 叶子节点: final_reward
-    - 共享节点: mean(所有包含此节点的路径的 final_rewards)
-    - 非共享节点: 当前路径的 final_reward
+    1. 为每个 tree_node_id 计算 reward:
+       - 非共享节点: 使用该分支的 final_reward
+       - 共享节点: mean(所有包含该节点的分支的 final_rewards)
+    2. 为每个 step 分配 reward:
+       - 根据 step.tree_node_id 查找对应的 reward
 
     Args:
         all_results: 所有分支的结果列表
-        shared_map: 共享节点映射
+        shared_map: 共享节点映射 {tree_node_id: [branch_0, branch_1, ...]}
     """
-    # 1. 首先为每个路径的所有 step 设置初始 reward (= final_reward)
-    for result in all_results:
-        steps = result["agent"].memory.steps
-        final_reward = result["final_reward"]
+    # 1. 计算每个 tree_node_id 的 reward
+    node_rewards = {}  # {tree_node_id: computed_reward}
 
-        for step in steps:
-            step.computed_reward = final_reward
-
-    # 2. 处理共享节点: 跨路径平均
-    for step_idx, branch_ids in shared_map.items():
-        # 收集所有分支在这个节点的后续 rewards (即各自的 final_reward)
-        descendant_rewards = []
+    # 首先处理共享节点: 平均所有包含该节点的分支的 reward
+    for tree_node_id, branch_ids in shared_map.items():
+        # 收集所有包含该节点的分支的 final_reward
+        rewards_for_this_node = []
 
         for branch_id in branch_ids:
             final_reward = all_results[branch_id]["final_reward"]
-            descendant_rewards.append(final_reward)
+            rewards_for_this_node.append(final_reward)
 
         # 计算平均 reward
-        if descendant_rewards:
-            avg_reward = sum(descendant_rewards) / len(descendant_rewards)
+        if rewards_for_this_node:
+            avg_reward = sum(rewards_for_this_node) / len(rewards_for_this_node)
+            node_rewards[tree_node_id] = avg_reward
 
-            # 更新所有分支中的这个共享节点
-            for branch_id in branch_ids:
-                agent = all_results[branch_id]["agent"]
-                if step_idx < len(agent.memory.steps):
-                    agent.memory.steps[step_idx].computed_reward = avg_reward
+    # 然后处理非共享节点: 使用该分支的 final_reward
+    for branch_idx, result in enumerate(all_results):
+        agent = result["agent"]
+        final_reward = result["final_reward"]
+
+        for step in agent.memory.steps:
+            if not hasattr(step, 'tree_node_id'):
+                continue
+
+            tree_node_id = step.tree_node_id
+
+            # 如果这个节点不是共享节点（没有在 shared_map 中），使用分支的 final_reward
+            if tree_node_id not in node_rewards:
+                node_rewards[tree_node_id] = final_reward
+
+    # 2. 为每个分支的每个 step 分配 reward
+    for result in all_results:
+        agent = result["agent"]
+
+        for step in agent.memory.steps:
+            # 跳过没有 tree_node_id 的 step（如 TaskStep）
+            if not hasattr(step, 'tree_node_id'):
+                continue
+
+            tree_node_id = step.tree_node_id
+
+            # 使用该节点的 computed_reward
+            step.computed_reward = node_rewards.get(
+                tree_node_id,
+                result["final_reward"]  # fallback
+            )
 
     print(f"🌳 Reward backpropagation:")
     print(f"   - Total branches: {len(all_results)}")
     print(f"   - Shared nodes: {len(shared_map)}")
+    print(f"   - Total nodes: {len(node_rewards)}")
     if shared_map:
-        print(f"   - Shared step indices: {list(shared_map.keys())}")
+        print(f"   - Shared tree_node_ids: {sorted(list(shared_map.keys()))}")
 
 
 if __name__ == "__main__":
