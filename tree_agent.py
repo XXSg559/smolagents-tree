@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from logging import getLogger
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Type, TypeAlias, TypedDict, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Type, TypeAlias, TypedDict, Union
 
 import yaml
 from huggingface_hub import create_repo, metadata_update, snapshot_download, upload_folder
@@ -728,10 +728,7 @@ You have been provided with these additional arguments, that you can access dire
     all_results = []
 
     for idx, agent in enumerate(finished_agents):
-        # 1. 构建 triplets (包含主 agent 和 sub agents)
-        triplets = build_triplets_from_agent(agent)
-
-        # 2. 计算 final_reward (从最后一步的输出)
+        # 1. 计算 final_reward (从最后一步的输出)
         final_reward = 0.0
         if agent.memory.steps:
             last_step = agent.memory.steps[-1]
@@ -739,10 +736,9 @@ You have been provided with these additional arguments, that you can access dire
                 # 简单评估: 有输出就给 1.0，后续可以改进
                 final_reward = 1.0
 
-        # 3. 构建结果字典 (兼容 Agent-Lightning 格式)
+        # 2. 构建结果字典 (先不构建 triplets,等 reward 回传后再构建)
         result = {
             "agent": agent,  # 保留 agent 对象用于调试
-            "triplets": triplets,
             "final_reward": final_reward,
             "metadata": {
                 "branch_index": idx,
@@ -754,7 +750,16 @@ You have been provided with these additional arguments, that you can access dire
         }
         all_results.append(result)
 
-    # 返回所有分支的结果 (或返回第一个)
+    # 3. 树内 reward 回传 (新增)
+    shared_map = identify_shared_nodes(all_results)
+    backpropagate_tree_rewards(all_results, shared_map)
+
+    # 4. 构建 triplets (在 reward 回传之后)
+    for result in all_results:
+        triplets = build_triplets_from_agent(result["agent"])
+        result["triplets"] = triplets
+
+    # 返回所有分支的结果
     return all_results
 
 
@@ -914,7 +919,7 @@ def build_triplets_from_agent(agent: TreeAgent) -> list:
                     "content": step.model_output,
                     "token_ids": response_token_ids if isinstance(response_token_ids, list) else []
                 },
-                "reward": None,  # 后续设置
+                "reward": getattr(step, 'computed_reward', None),  # 使用回传后的 reward
                 "metadata": {
                     "agent_name": agent.name or "main_agent",
                     "step_number": step_num,
@@ -926,6 +931,9 @@ def build_triplets_from_agent(agent: TreeAgent) -> list:
 
         # 2. 添加 sub agent 的 triplets (如果这一步调用了 sub agent)
         if step_num in agent._sub_agent_memories:
+            # Sub agent 使用父节点的 computed_reward
+            parent_reward = getattr(step, 'computed_reward', None)
+
             for sub_name, sub_data in agent._sub_agent_memories[step_num].items():
                 sub_steps = sub_data['steps']
 
@@ -950,7 +958,7 @@ def build_triplets_from_agent(agent: TreeAgent) -> list:
                                 "content": sub_step.model_output,
                                 "token_ids": sub_response_token_ids if isinstance(sub_response_token_ids, list) else []
                             },
-                            "reward": None,
+                            "reward": parent_reward,  # Sub agent 继承父节点 reward
                             "metadata": {
                                 "agent_name": sub_name,
                                 "parent_agent": agent.name or "main_agent",
@@ -1131,6 +1139,88 @@ def print_triplets_summary(triplets: list):
 
         if metadata.get('has_error'):
             print("     ⚠️ Has error")
+
+def identify_shared_nodes(all_results: List[dict]) -> Dict[int, List[int]]:
+    """
+    识别哪些 step 在多条路径中共享
+
+    Args:
+        all_results: 所有分支的结果列表
+
+    Returns:
+        {step_index: [branch_0, branch_1, ...]}
+        表示每个 step 被哪些分支共享
+    """
+    if not all_results:
+        return {}
+
+    shared_map = {}
+
+    # 找到最小路径长度
+    min_steps = min(len(r["agent"].memory.steps) for r in all_results)
+
+    # 遍历每个 step 位置
+    for step_idx in range(min_steps):
+        # 收集在这个位置有 step 的分支
+        branches_with_step = []
+
+        for branch_idx, result in enumerate(all_results):
+            if step_idx < len(result["agent"].memory.steps):
+                branches_with_step.append(branch_idx)
+
+        # 如果多个分支共享这个位置,记录下来
+        if len(branches_with_step) > 1:
+            shared_map[step_idx] = branches_with_step
+
+    return shared_map
+
+
+def backpropagate_tree_rewards(all_results: List[dict], shared_map: Dict[int, List[int]]):
+    """
+    跨路径回传 reward
+
+    策略:
+    - 叶子节点: final_reward
+    - 共享节点: mean(所有包含此节点的路径的 final_rewards)
+    - 非共享节点: 当前路径的 final_reward
+
+    Args:
+        all_results: 所有分支的结果列表
+        shared_map: 共享节点映射
+    """
+    # 1. 首先为每个路径的所有 step 设置初始 reward (= final_reward)
+    for result in all_results:
+        steps = result["agent"].memory.steps
+        final_reward = result["final_reward"]
+
+        for step in steps:
+            step.computed_reward = final_reward
+
+    # 2. 处理共享节点: 跨路径平均
+    for step_idx, branch_ids in shared_map.items():
+        # 收集所有分支在这个节点的后续 rewards (即各自的 final_reward)
+        descendant_rewards = []
+
+        for branch_id in branch_ids:
+            final_reward = all_results[branch_id]["final_reward"]
+            descendant_rewards.append(final_reward)
+
+        # 计算平均 reward
+        if descendant_rewards:
+            avg_reward = sum(descendant_rewards) / len(descendant_rewards)
+
+            # 更新所有分支中的这个共享节点
+            for branch_id in branch_ids:
+                agent = all_results[branch_id]["agent"]
+                if step_idx < len(agent.memory.steps):
+                    agent.memory.steps[step_idx].computed_reward = avg_reward
+
+    print(f"🌳 Reward backpropagation:")
+    print(f"   - Total branches: {len(all_results)}")
+    print(f"   - Shared nodes: {len(shared_map)}")
+    if shared_map:
+        print(f"   - Shared step indices: {list(shared_map.keys())}")
+
 
 if __name__ == "__main__":
 

@@ -343,6 +343,9 @@ class TreeLitAgent(LitAgent):
             # Messages (序列化为 JSON 字符串)
             "messages": messages_json,
             "response_content": response.get("content", ""),
+
+            # Reward (树内回传后的奖励)
+            "reward": triplet.get("reward", None),
         }
 
         # 如果是 sub agent，添加父节点信息
