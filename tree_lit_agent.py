@@ -246,7 +246,7 @@ class TreeLitAgent(LitAgent):
         """
         spans = []
 
-        agent = result["agent"]
+        # agent = result["agent"]
         triplets = result["triplets"]
         final_reward = result["final_reward"]
         metadata = result["metadata"]

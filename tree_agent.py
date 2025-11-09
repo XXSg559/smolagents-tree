@@ -648,7 +648,9 @@ async def training_rollout_async(
         rollout: Any,
         temperature: float = 1.0,
         enable_step_level_branching: bool = False,
+        compute_reward: Optional[Callable[[Any, Any], float]] = None,
     ) -> Any:
+    # This is a case specific training rollout function for TreeAgent
     triplets = []  
     conversation_history = []  
 
@@ -666,7 +668,8 @@ async def training_rollout_async(
         additional_authorized_imports= ["sympy"],
         name = "sympy_agent",
         description = "能使用 sympy 库进行精确的符号计算，调用它来解决数学计算相关的子问题",
-        instructions="快速完成数学计算相关的子任务"
+        instructions="快速完成数学计算相关的子任务",
+        verbosity_level=0,
     )
     main_agent = TreeAgent(
         tools= [],
@@ -675,6 +678,7 @@ async def training_rollout_async(
         max_steps=2,
         stream_outputs=True,
         instructions= "你作为planner,将问题拆分成子步骤,对于细粒度问题分配给子代理来解决",
+        verbosity_level=0,
     )  
     agent_dict = main_agent.to_dict()
 
@@ -743,6 +747,7 @@ You have been provided with these additional arguments, that you can access dire
             if hasattr(last_step, 'action_output') and last_step.action_output:
                 # 简单评估: 有输出就给 1.0，后续可以改进
                 final_reward = 1.0
+                # final_reward = compute_rewrad(last_step.action_output, task)
 
         # 2. 构建结果字典 (先不构建 triplets,等 reward 回传后再构建)
         result = {
@@ -766,6 +771,7 @@ You have been provided with these additional arguments, that you can access dire
     for result in all_results:
         triplets = build_triplets_from_agent(result["agent"])
         result["triplets"] = triplets
+        result.pop("agent")  # 移除 agent 对象，减小内存占用
 
     # 返回所有分支的结果
     return all_results
@@ -990,20 +996,20 @@ def build_triplets_from_agent(agent: TreeAgent) -> list:
 
 def agent_copy(original_model, original_dict: dict[str, Any], memory, state) -> TreeAgent:
     # 检查序列化的数据
-    print("=== Checking serialized data ===")
-    for ma_dict in original_dict.get("managed_agents", []):
-        print(f"Sub-agent '{ma_dict['name']}' authorized_imports in dict:")
-        print(f"  {ma_dict.get('authorized_imports')}")
+    # print("=== Checking serialized data ===")
+    # for ma_dict in original_dict.get("managed_agents", []):
+    #     print(f"Sub-agent '{ma_dict['name']}' authorized_imports in dict:")
+    #     print(f"  {ma_dict.get('authorized_imports')}")
     
     # 通过 from_dict 创建新实例
     new_agent = TreeAgent.from_dict(original_dict)
     
     # 检查恢复后的数据
-    print("\n=== Checking restored agent ===")
-    for name, sub_agent in new_agent.managed_agents.items():
-        print(f"Sub-agent '{name}' authorized_imports after restore:")
-        print(f"  {sub_agent.authorized_imports}")
-        print(f"  Has 'sympy': {'sympy' in sub_agent.authorized_imports}")
+    # print("\n=== Checking restored agent ===")
+    # for name, sub_agent in new_agent.managed_agents.items():
+    #     print(f"Sub-agent '{name}' authorized_imports after restore:")
+    #     print(f"  {sub_agent.authorized_imports}")
+    #     print(f"  Has 'sympy': {'sympy' in sub_agent.authorized_imports}")
     
     # 直接复用原 agent 的 model 对象，避免重新初始化和 API key 问题
     new_agent.model = original_model
@@ -1027,7 +1033,7 @@ def agent_copy(original_model, original_dict: dict[str, Any], memory, state) -> 
     new_agent.python_executor.send_variables(variables=new_agent.state)
     new_agent.python_executor.send_tools({**new_agent.tools, **new_agent.managed_agents})
     
-    test_authorized_imports(new_agent)
+    # test_authorized_imports(new_agent)
     
     return new_agent
     
