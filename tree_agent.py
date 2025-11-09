@@ -820,8 +820,15 @@ async def _training_rollout_async_stream(
         cloned_agent._branch_point_step = step_number
         branch_agents.append(cloned_agent)
 
-    async def _run_branch(branch_agent: TreeAgent) -> tuple[list[StreamEvent], bool]:
+    async def _run_branch(branch_agent: TreeAgent, branch_idx: int) -> tuple[list[StreamEvent], bool]:
         branch_step = copy.deepcopy(now_step)
+
+        # 如果是 sub-agent 调用 且 不是第一个分支，分配新的 tree_node_id
+        # 因为不同分支可能执行不同的 sub-agent 代码，产生不同结果
+        if has_sub_call and branch_idx > 0:
+            branch_step.tree_node_id = tree_node_counter[0]
+            tree_node_counter[0] += 1
+
         final_action: ActionOutput | None = None
         events: list[StreamEvent] = []
         is_final = False
@@ -891,7 +898,7 @@ async def _training_rollout_async_stream(
         return events, is_final
 
     branch_results = await asyncio.gather(
-        *(asyncio.create_task(_run_branch(branch_agent)) for branch_agent in branch_agents)
+        *(asyncio.create_task(_run_branch(branch_agent, idx)) for idx, branch_agent in enumerate(branch_agents))
     )
 
     return [(agent, is_final) for agent, (_, is_final) in zip(branch_agents, branch_results)]
