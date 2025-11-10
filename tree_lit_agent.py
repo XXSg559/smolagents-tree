@@ -29,9 +29,7 @@ from tree_agent import (
     TreeAgent,
 )
 
-from smolagents import VLLMModel
-
-model = VLLMModel()
+from smolagents import LiteLLMModel
 
 class TreeLitAgent(LitAgent):
     """
@@ -40,10 +38,8 @@ class TreeLitAgent(LitAgent):
     将树状 rollout 转换为 Agent-Lightning 的 Span 格式，
     支持样本剪枝和奖励回传。
     """
-
     def __init__(
         self,
-        model_id: str = "deepseek/deepseek-chat",
         temperature: float = 1.0,
         enable_step_level_branching: bool = False,
         min_reward_threshold: float = 0.3,
@@ -86,7 +82,6 @@ class TreeLitAgent(LitAgent):
             - Tracer 无法理解树状结构和多路径分支
         """
         super().__init__()
-        self.model = model
         self.temperature = temperature
         self.enable_step_level_branching = enable_step_level_branching
         self.min_reward_threshold = min_reward_threshold
@@ -111,15 +106,29 @@ class TreeLitAgent(LitAgent):
         Returns:
             List[Span]: Agent-Lightning 格式的 trace spans
         """
-        # 0. init agent, you shold 实现 你的 自定义 agent
+        # 0. 从 resources 获取 model (Trainer 自动通过 LLMProxy 提供)
+        llm = resources["main_llm"]
+        if llm:
+            # agent-lightning v1 模式
+            model = LiteLLMModel(
+                model_id=llm.model,  
+                api_base=llm.get_base_url(rollout.rollout_id, rollout.attempt.attempt_id)        
+            )
+        else:
+            # 兼容模式: 如果没有 resources，使用默认配置（需要手动启动 vLLM Server）
+            raise ValueError(
+                "resources['llm'] not found. "
+                "Make sure Trainer is configured with llm_config."
+            )
 
+        # 1. 初始化 agent
         main_agent = TreeAgent(
-            tools= [],
+            tools=[],
             model=model,
             managed_agents=[],
             max_steps=2,
             stream_outputs=True,
-            instructions= "你作为planner,将问题拆分成子步骤,对于细粒度问题分配给子代理来解决",
+            instructions="你作为planner,将问题拆分成子步骤,对于细粒度问题分配给子代理来解决",
             verbosity_level=0,
         )  
         # 1. 运行树状 rollout，生成多个分支
