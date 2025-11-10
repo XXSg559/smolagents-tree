@@ -262,7 +262,7 @@ class TreeAgent(CodeAgent):
     # 为了实现树状结构的agent，需要拆开_step_stream函数，以便在外部控制流程
     # 这里应该只实现 agent_level
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, enable_vllm_token_ids: bool = True, **kwargs):
         super().__init__(*args, **kwargs)
         # 用于存储每个 step 的 sub agent memories
         # 格式: {step_number: {agent_name: {"memory": AgentMemory, "messages": list, "steps": list}}}
@@ -272,6 +272,9 @@ class TreeAgent(CodeAgent):
         self._parent_agent: Optional['TreeAgent'] = None  # 父 agent (分支来源)
         self._branch_point_step: Optional[int] = None     # 从父 agent 的哪个 step 分支出来的
         self._agent_id: str = str(uuid.uuid4())           # 唯一标识
+
+        # vLLM token ID 支持
+        self.enable_vllm_token_ids = enable_vllm_token_ids
 
     def _generate_model_output(self, memory_step: ActionStep) -> ActionStep:
         memory_step.model_input_messages = self.write_memory_to_messages()
@@ -286,6 +289,9 @@ class TreeAgent(CodeAgent):
             additional_args: dict[str, Any] = {}
             if self._use_structured_outputs_internally:
                 additional_args["response_format"] = CODEAGENT_RESPONSE_FORMAT
+            # 添加 return_token_ids 参数 (用于 vLLM)
+            if self.enable_vllm_token_ids:
+                additional_args["return_token_ids"] = True
             chat_message: ChatMessage = self.model.generate(
                 input_messages,
                 stop_sequences=stop_sequences,
@@ -912,39 +918,85 @@ def build_triplets_from_agent(agent: TreeAgent, tokenizer: Any = None) -> list:
     - 每个 Triplet 包含 prompt, response, reward
     - prompt/response 是字典，包含 token_ids (如果可用)
 
+    Token IDs 获取方式说明:
+
+    混合模式 (当前实现): API 优先 + 手动 tokenization 作为 fallback
+        Priority 1: 从 API 响应提取 token IDs (vLLM with return_token_ids=True)
+            - 优势: 避免 retokenization drift、与推理端完全一致
+            - 要求: LLM API 支持返回 token IDs (如 vLLM v0.10.2+)
+
+        Priority 2: 手动 tokenization (fallback)
+            - 使用用户提供的 tokenizer 手动计算 token IDs
+            - 优势: 通用性、不依赖特定 LLM 后端
+            - 适用: 非 vLLM 后端或 API 不返回 token IDs 时
+
+        Priority 3: 空列表 (无 token IDs 可用)
+            - 当既没有 API token IDs 也没有 tokenizer 时
+            - 训练时 VERL 会警告但不会失败
+
+    为什么使用混合模式:
+    1. 最佳实践: vLLM token IDs 避免 drift (vLLM blog post 推荐)
+    2. 向后兼容: 保留 tokenizer 参数，支持非 vLLM 后端
+    3. 树状结构: 手动构造 spans 表示 MCTS 树，不依赖 tracer
+    4. 细粒度 reward: backpropagate_tree_rewards 在 triplet 生成前完成
+
     Args:
         agent: TreeAgent 实例
         tokenizer: Hugging Face tokenizer 实例，用于将 messages 转换为 token_ids
+                  如果为 None，token_ids 将为空列表
 
     Returns:
         List of triplet dictionaries (not Pydantic models, for flexibility)
     """
-    def tokenize_messages(messages: list, tokenizer: Any) -> list:
-        """使用 tokenizer 将 messages 转换为 token_ids"""
-        if tokenizer is None:
-            return []
-        try:
-            # 使用 apply_chat_template 将 messages 转换为 token_ids
-            # add_generation_prompt=False 因为我们要的是完整对话的 token_ids
-            token_ids = tokenizer.apply_chat_template(
-                messages,
-                add_generation_prompt=False,
-                tokenize=True
-            )
-            return token_ids if isinstance(token_ids, list) else []
-        except Exception:
-            # 如果 tokenizer 不支持 apply_chat_template，返回空列表
-            return []
+    def get_token_ids_hybrid(
+        step: ActionStep,
+        messages: list,
+        response_text: str,
+        tokenizer: Any = None
+    ) -> tuple[list, list]:
+        """
+        混合模式获取 token IDs:
+        Priority 1: 从 step 属性提取 (API 返回)
+        Priority 2: 手动 tokenization (tokenizer)
+        Priority 3: 空列表
 
-    def tokenize_text(text: str, tokenizer: Any) -> list:
-        """使用 tokenizer 将文本转换为 token_ids"""
-        if tokenizer is None:
-            return []
-        try:
-            token_ids = tokenizer.encode(text, add_special_tokens=False)
-            return token_ids if isinstance(token_ids, list) else []
-        except Exception:
-            return []
+        Args:
+            step: ActionStep，可能包含 prompt_token_ids/response_token_ids 属性
+            messages: prompt messages (用于 fallback tokenization)
+            response_text: response text (用于 fallback tokenization)
+            tokenizer: Hugging Face tokenizer (可选)
+
+        Returns:
+            (prompt_token_ids, response_token_ids) tuple
+        """
+        # Priority 1: Try API-returned token IDs
+        prompt_ids = getattr(step, 'prompt_token_ids', None)
+        response_ids = getattr(step, 'response_token_ids', None)
+
+        if prompt_ids is not None and response_ids is not None:
+            # Handle vLLM's List[List[int]] format for response_token_ids
+            if isinstance(response_ids, list) and response_ids and isinstance(response_ids[0], list):
+                response_ids = response_ids[0]  # Take first choice
+            return list(prompt_ids), list(response_ids)
+
+        # Priority 2: Manual tokenization
+        if tokenizer is not None:
+            try:
+                prompt_ids = tokenizer.apply_chat_template(
+                    messages,
+                    add_generation_prompt=False,
+                    tokenize=True
+                )
+                response_ids = tokenizer.encode(response_text, add_special_tokens=False)
+                return (
+                    prompt_ids if isinstance(prompt_ids, list) else [],
+                    response_ids if isinstance(response_ids, list) else []
+                )
+            except Exception:
+                pass
+
+        # Priority 3: Empty lists
+        return [], []
 
     triplets = []
 
@@ -960,9 +1012,13 @@ def build_triplets_from_agent(agent: TreeAgent, tokenizer: Any = None) -> list:
             # 构建 prompt (包含历史对话到当前 step)
             messages_until_step = step.model_input_messages
 
-            # 使用 tokenizer 转换为 token_ids
-            prompt_token_ids = tokenize_messages(messages_until_step, tokenizer)
-            response_token_ids = tokenize_text(step.model_output, tokenizer)
+            # 使用混合模式获取 token_ids
+            prompt_token_ids, response_token_ids = get_token_ids_hybrid(
+                step=step,
+                messages=messages_until_step,
+                response_text=step.model_output,
+                tokenizer=tokenizer
+            )
 
             triplet = {
                 "prompt": {
@@ -996,9 +1052,13 @@ def build_triplets_from_agent(agent: TreeAgent, tokenizer: Any = None) -> list:
                         continue
 
                     if sub_step.model_input_messages and sub_step.model_output_message:
-                        # 使用 tokenizer 转换 sub agent 的 messages 和 response
-                        sub_prompt_token_ids = tokenize_messages(sub_step.model_input_messages, tokenizer)
-                        sub_response_token_ids = tokenize_text(sub_step.model_output, tokenizer)
+                        # 使用混合模式获取 sub agent 的 token_ids
+                        sub_prompt_token_ids, sub_response_token_ids = get_token_ids_hybrid(
+                            step=sub_step,
+                            messages=sub_step.model_input_messages,
+                            response_text=sub_step.model_output,
+                            tokenizer=tokenizer
+                        )
 
                         sub_triplet = {
                             "prompt": {

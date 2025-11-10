@@ -59,6 +59,28 @@ class TreeLitAgent(LitAgent):
             min_branches_to_keep: 即使低于阈值，也保留的最小分支数
             prune_enabled: 是否启用剪枝
             tokenizer: Hugging Face tokenizer 实例，用于将 messages 转换为 token_ids
+
+        Token IDs 说明:
+            采用混合模式获取 token IDs:
+
+            Priority 1: vLLM API 自动返回（推荐）
+            - 当 LLM 后端支持 return_token_ids=True 时（如 vLLM v0.10.2+）
+            - 避免 retokenization drift，确保训推一致性
+            - TreeAgent 会自动从 API 响应提取 token IDs
+
+            Priority 2: 手动 tokenization（fallback）
+            - 通过 tokenizer 参数提供 Hugging Face tokenizer
+            - 适用于不支持 return_token_ids 的 LLM 后端
+            - 向后兼容，通用性强
+
+            Priority 3: 无 token IDs（会警告）
+            - 当既没有 API token IDs 也没有 tokenizer 时
+            - VERL 训练时会警告但不会失败
+
+            为什么树状 rollout 需要手动构造 spans？
+            - MCTS 树结构特殊（一个 rollout → 多条 branch）
+            - Step 细粒度 reward 需要 backpropagate_tree_rewards
+            - Tracer 无法理解树状结构和多路径分支
         """
         super().__init__()
         self.model_id = model_id
