@@ -46,6 +46,7 @@ class TreeLitAgent(LitAgent):
         min_reward_threshold: float = 0.3,
         min_branches_to_keep: int = 1,
         prune_enabled: bool = True,
+        tokenizer: Any = None,
     ):
         """
         初始化 TreeLitAgent
@@ -57,6 +58,7 @@ class TreeLitAgent(LitAgent):
             min_reward_threshold: 剪枝阈值，低于此奖励的分支会被剪除
             min_branches_to_keep: 即使低于阈值，也保留的最小分支数
             prune_enabled: 是否启用剪枝
+            tokenizer: Hugging Face tokenizer 实例，用于将 messages 转换为 token_ids
         """
         super().__init__()
         self.model_id = model_id
@@ -65,6 +67,7 @@ class TreeLitAgent(LitAgent):
         self.min_reward_threshold = min_reward_threshold
         self.min_branches_to_keep = min_branches_to_keep
         self.prune_enabled = prune_enabled
+        self.tokenizer = tokenizer
 
     async def training_rollout_async(
         self,
@@ -84,12 +87,14 @@ class TreeLitAgent(LitAgent):
             List[Span]: Agent-Lightning 格式的 trace spans
         """
         # 1. 运行树状 rollout，生成多个分支
+        # TODO： 实现自己的 training_rollout_async 方法，而非调用 tree_agent 的case
         results = await training_rollout_async(
             task=task,
             resources=None,  # 暂时不使用 resources
             rollout=None,    # 暂时不使用 rollout
             temperature=self.temperature,
             enable_step_level_branching=self.enable_step_level_branching,
+            tokenizer=self.tokenizer,
         )
 
         if not results:
@@ -107,19 +112,23 @@ class TreeLitAgent(LitAgent):
         # 3. 转换所有分支为 Span 格式
         all_spans = []
 
-        # 兼容不同的 rollout 对象格式
-        rollout_id = getattr(rollout, 'rollout_id', getattr(rollout, 'uid', 'unknown'))
-        attempt_id = getattr(rollout, 'attempt_id', 0)
+        # 获取 rollout 信息
+        rollout_id = rollout.rollout_id
+
+        # 从 metadata 中提取 data_id (用于 GRPO 分组)
+        # data_id 是任务级别的 ID，同一任务的多个 rollout 共享相同 data_id
+        metadata = getattr(rollout, 'metadata', {}) or {}
+        data_id = metadata.get('data_id', rollout_id)  # 如果没有 data_id，fallback 到 rollout_id
 
         for branch_idx, result in enumerate(results):
-            # 每个分支有独立的 sequence_id
-            sequence_id = f"{rollout_id}_{attempt_id}_{branch_idx}"
+            # 每个分支有独立的 sequence_id (整数类型)
+            sequence_id = branch_idx
 
             # 转换当前分支为 spans
             branch_spans = self._convert_to_spans(
                 result=result,
                 rollout_id=rollout_id,
-                attempt_id=attempt_id,
+                data_id=data_id,  # 传递 data_id 用于 GRPO 分组
                 sequence_id=sequence_id,
                 branch_index=branch_idx,
             )
@@ -215,8 +224,8 @@ class TreeLitAgent(LitAgent):
         self,
         result: dict,
         rollout_id: str,
-        attempt_id: int,
-        sequence_id: str,
+        data_id: str,
+        sequence_id: int,
         branch_index: int,
     ) -> List[Span]:
         """
@@ -227,18 +236,17 @@ class TreeLitAgent(LitAgent):
         - LLM call spans: 代表每个 triplet (prompt + response)
 
         重要属性:
-        - uid: 用于 GRPO 分组（同一个 uid 的 rollouts 互相比较）
-        - attempt_id: 重试次数
-        - sequence_id: 序列 ID
+        - uid: 用于 GRPO 分组（data_id，同一任务的多个 rollout 共享）
+        - sequence_id: 序列 ID（整数，用于排序）
         - prompt_token_ids: Prompt token IDs（训推一致性）
         - response_token_ids: Response token IDs
         - final_reward: 最终奖励（叶子节点）
 
         Args:
             result: 单个分支的 rollout 结果
-            rollout_id: Rollout ID
-            attempt_id: 尝试 ID
-            sequence_id: 序列 ID
+            rollout_id: Rollout ID（用于 trace_id）
+            data_id: Data ID（用于 GRPO 分组的 uid）
+            sequence_id: 序列 ID（整数）
             branch_index: 分支索引
 
         Returns:
@@ -264,8 +272,7 @@ class TreeLitAgent(LitAgent):
             end_time=datetime.now().timestamp(),
             attributes={
                 # Agent-Lightning 核心属性
-                "uid": rollout_id,  # 用于 GRPO 分组
-                "attempt_id": attempt_id,
+                "uid": data_id,  # 用于 GRPO 分组（data_id，不是 rollout_id！）
                 "sequence_id": sequence_id,
                 "final_reward": final_reward,
 
@@ -286,6 +293,7 @@ class TreeLitAgent(LitAgent):
                 triplet_index=idx,
                 parent_span_id=root_span_id,
                 trace_id=rollout_id,
+                data_id=data_id,  # 传递 data_id
                 sequence_id=sequence_id,
             )
             spans.append(llm_span)
@@ -298,7 +306,8 @@ class TreeLitAgent(LitAgent):
         triplet_index: int,
         parent_span_id: str,
         trace_id: str,
-        sequence_id: str,
+        data_id: str,
+        sequence_id: int,
     ) -> Span:
         """
         从 triplet 创建 LLM call span
@@ -308,7 +317,8 @@ class TreeLitAgent(LitAgent):
             triplet_index: Triplet 索引
             parent_span_id: 父 span ID
             trace_id: Trace ID
-            sequence_id: Sequence ID
+            data_id: Data ID（用于 uid）
+            sequence_id: Sequence ID（整数）
 
         Returns:
             LLM call span
@@ -326,8 +336,11 @@ class TreeLitAgent(LitAgent):
         # LLM span 的属性
         attributes = {
             # Agent-Lightning 核心属性
-            "uid": trace_id,
+            "uid": data_id,  # 用于 GRPO 分组（data_id，不是 trace_id！）
             "sequence_id": sequence_id,
+
+            # OpenTelemetry 标准属性
+            "gen_ai.response.id": str(uuid.uuid4()),  # 用于去重
 
             # Triplet 元数据
             "agent_name": metadata.get("agent_name", "unknown"),

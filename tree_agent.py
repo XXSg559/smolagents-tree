@@ -649,6 +649,7 @@ async def training_rollout_async(
         temperature: float = 1.0,
         enable_step_level_branching: bool = False,
         compute_reward: Optional[Callable[[Any, Any], float]] = None,
+        tokenizer: Any = None,
     ) -> Any:
     # This is a case specific training rollout function for TreeAgent
     triplets = []  
@@ -769,7 +770,7 @@ You have been provided with these additional arguments, that you can access dire
 
     # 4. 构建 triplets (在 reward 回传之后)
     for result in all_results:
-        triplets = build_triplets_from_agent(result["agent"])
+        triplets = build_triplets_from_agent(result["agent"], tokenizer=tokenizer)
         result["triplets"] = triplets
         result.pop("agent")  # 移除 agent 对象，减小内存占用
 
@@ -903,7 +904,7 @@ async def _training_rollout_async_stream(
 
     return [(agent, is_final) for agent, (_, is_final) in zip(branch_agents, branch_results)]
 
-def build_triplets_from_agent(agent: TreeAgent) -> list:
+def build_triplets_from_agent(agent: TreeAgent, tokenizer: Any = None) -> list:
     """
     从 agent 的 memory 和 sub_agent_memories 构建 Triplet 序列
 
@@ -913,10 +914,38 @@ def build_triplets_from_agent(agent: TreeAgent) -> list:
 
     Args:
         agent: TreeAgent 实例
+        tokenizer: Hugging Face tokenizer 实例，用于将 messages 转换为 token_ids
 
     Returns:
         List of triplet dictionaries (not Pydantic models, for flexibility)
     """
+    def tokenize_messages(messages: list, tokenizer: Any) -> list:
+        """使用 tokenizer 将 messages 转换为 token_ids"""
+        if tokenizer is None:
+            return []
+        try:
+            # 使用 apply_chat_template 将 messages 转换为 token_ids
+            # add_generation_prompt=False 因为我们要的是完整对话的 token_ids
+            token_ids = tokenizer.apply_chat_template(
+                messages,
+                add_generation_prompt=False,
+                tokenize=True
+            )
+            return token_ids if isinstance(token_ids, list) else []
+        except Exception:
+            # 如果 tokenizer 不支持 apply_chat_template，返回空列表
+            return []
+
+    def tokenize_text(text: str, tokenizer: Any) -> list:
+        """使用 tokenizer 将文本转换为 token_ids"""
+        if tokenizer is None:
+            return []
+        try:
+            token_ids = tokenizer.encode(text, add_special_tokens=False)
+            return token_ids if isinstance(token_ids, list) else []
+        except Exception:
+            return []
+
     triplets = []
 
     # 遍历主 agent 的每个 step
@@ -928,25 +957,21 @@ def build_triplets_from_agent(agent: TreeAgent) -> list:
 
         # 1. 构建主 agent 的 triplet
         if step.model_input_messages and step.model_output_message:
-            # 提取 token_ids (如果有)
-            prompt_token_ids = getattr(step, 'prompt_token_ids', [])
-            response_token_ids = getattr(step, 'response_token_ids', [])
-
-            # 也可以从 model_output_message 中提取
-            if not response_token_ids and hasattr(step.model_output_message, 'token_ids'):
-                response_token_ids = step.model_output_message.token_ids
-
             # 构建 prompt (包含历史对话到当前 step)
             messages_until_step = step.model_input_messages
+
+            # 使用 tokenizer 转换为 token_ids
+            prompt_token_ids = tokenize_messages(messages_until_step, tokenizer)
+            response_token_ids = tokenize_text(step.model_output, tokenizer)
 
             triplet = {
                 "prompt": {
                     "messages": messages_until_step,
-                    "token_ids": prompt_token_ids if isinstance(prompt_token_ids, list) else []
+                    "token_ids": prompt_token_ids
                 },
                 "response": {
                     "content": step.model_output,
-                    "token_ids": response_token_ids if isinstance(response_token_ids, list) else []
+                    "token_ids": response_token_ids
                 },
                 "reward": getattr(step, 'computed_reward', None),  # 使用回传后的 reward
                 "metadata": {
@@ -971,21 +996,18 @@ def build_triplets_from_agent(agent: TreeAgent) -> list:
                         continue
 
                     if sub_step.model_input_messages and sub_step.model_output_message:
-                        # 提取 sub agent 的 token_ids
-                        sub_prompt_token_ids = getattr(sub_step, 'prompt_token_ids', [])
-                        sub_response_token_ids = getattr(sub_step, 'response_token_ids', [])
-
-                        if not sub_response_token_ids and hasattr(sub_step.model_output_message, 'token_ids'):
-                            sub_response_token_ids = sub_step.model_output_message.token_ids
+                        # 使用 tokenizer 转换 sub agent 的 messages 和 response
+                        sub_prompt_token_ids = tokenize_messages(sub_step.model_input_messages, tokenizer)
+                        sub_response_token_ids = tokenize_text(sub_step.model_output, tokenizer)
 
                         sub_triplet = {
                             "prompt": {
                                 "messages": sub_step.model_input_messages,
-                                "token_ids": sub_prompt_token_ids if isinstance(sub_prompt_token_ids, list) else []
+                                "token_ids": sub_prompt_token_ids
                             },
                             "response": {
                                 "content": sub_step.model_output,
-                                "token_ids": sub_response_token_ids if isinstance(sub_response_token_ids, list) else []
+                                "token_ids": sub_response_token_ids
                             },
                             "reward": parent_reward,  # Sub agent 继承父节点 reward
                             "metadata": {
