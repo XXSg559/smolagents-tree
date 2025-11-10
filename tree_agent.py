@@ -261,6 +261,7 @@ class TreeAgent(CodeAgent):
 
     # 为了实现树状结构的agent，需要拆开_step_stream函数，以便在外部控制流程
     # 这里应该只实现 agent_level
+    # 默认需要 VLLM 引擎？
 
     def __init__(self, *args, enable_vllm_token_ids: bool = True, **kwargs):
         super().__init__(*args, **kwargs)
@@ -648,7 +649,8 @@ class TreeAgent(CodeAgent):
 import smolagents.agents as _smol_agents_module
 setattr(_smol_agents_module, "TreeAgent", TreeAgent)
 
-async def training_rollout_async(
+async def tree_training_rollout_async(
+        main_agent: TreeAgent | None,
         task: Any,
         resources:  None,
         rollout: Any,
@@ -660,33 +662,34 @@ async def training_rollout_async(
     # This is a case specific training rollout function for TreeAgent
     triplets = []  
     conversation_history = []  
+    # 兼容以前的实现
+    if main_agent is None:
+        model = LiteLLMModel(
+            model_id="deepseek/deepseek-chat",
+            api_key=os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("deepseek"),
+            api_base="https://api.deepseek.com",
+        )
 
-    model = LiteLLMModel(
-        model_id="deepseek/deepseek-chat",
-        api_key=os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("deepseek"),
-        api_base="https://api.deepseek.com",
-    )
-
-    sub_agent = TreeAgent(
-        tools= [],
-        model=model,
-        max_steps=3,
-        stream_outputs=True,
-        additional_authorized_imports= ["sympy"],
-        name = "sympy_agent",
-        description = "能使用 sympy 库进行精确的符号计算，调用它来解决数学计算相关的子问题",
-        instructions="快速完成数学计算相关的子任务",
-        verbosity_level=0,
-    )
-    main_agent = TreeAgent(
-        tools= [],
-        model=model,
-        managed_agents=[sub_agent],
-        max_steps=2,
-        stream_outputs=True,
-        instructions= "你作为planner,将问题拆分成子步骤,对于细粒度问题分配给子代理来解决",
-        verbosity_level=0,
-    )  
+        sub_agent = TreeAgent(
+            tools= [],
+            model=model,
+            max_steps=3,
+            stream_outputs=True,
+            additional_authorized_imports= ["sympy"],
+            name = "sympy_agent",
+            description = "能使用 sympy 库进行精确的符号计算，调用它来解决数学计算相关的子问题",
+            instructions="快速完成数学计算相关的子任务",
+            verbosity_level=0,
+        )
+        main_agent = TreeAgent(
+            tools= [],
+            model=model,
+            managed_agents=[sub_agent],
+            max_steps=2,
+            stream_outputs=True,
+            instructions= "你作为planner,将问题拆分成子步骤,对于细粒度问题分配给子代理来解决",
+            verbosity_level=0,
+        )  
     agent_dict = main_agent.to_dict()
 
     # print(agent_dict)

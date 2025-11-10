@@ -25,10 +25,13 @@ from agentlightning.types import (
 from typing import Dict, Any
 
 from tree_agent import (
-    training_rollout_async,
+    tree_training_rollout_async,
     TreeAgent,
 )
 
+from smolagents import VLLMModel
+
+model = VLLMModel()
 
 class TreeLitAgent(LitAgent):
     """
@@ -83,7 +86,7 @@ class TreeLitAgent(LitAgent):
             - Tracer 无法理解树状结构和多路径分支
         """
         super().__init__()
-        self.model_id = model_id
+        self.model = model
         self.temperature = temperature
         self.enable_step_level_branching = enable_step_level_branching
         self.min_reward_threshold = min_reward_threshold
@@ -108,9 +111,21 @@ class TreeLitAgent(LitAgent):
         Returns:
             List[Span]: Agent-Lightning 格式的 trace spans
         """
+        # 0. init agent, you shold 实现 你的 自定义 agent
+
+        main_agent = TreeAgent(
+            tools= [],
+            model=model,
+            managed_agents=[],
+            max_steps=2,
+            stream_outputs=True,
+            instructions= "你作为planner,将问题拆分成子步骤,对于细粒度问题分配给子代理来解决",
+            verbosity_level=0,
+        )  
         # 1. 运行树状 rollout，生成多个分支
-        # TODO： 实现自己的 training_rollout_async 方法，而非调用 tree_agent 的case
-        results = await training_rollout_async(
+        # TODO： 实现自己的 training_rollout_async 方法，而非调用 tree_agent 的case,具体来说，在外部声明model，agent等，然后传入，所以修改 raining_rollout_async
+        results = await tree_training_rollout_async(
+            agent = main_agent,
             task=task,
             resources=None,  # 暂时不使用 resources
             rollout=None,    # 暂时不使用 rollout
