@@ -301,18 +301,16 @@ class TreeAgent(CodeAgent):
             memory_step.model_output_message = chat_message
             output_text = chat_message.content
 
-            # 捕获 token_ids (如果模型返回了)
-            if hasattr(chat_message, 'prompt_token_ids'):
-                memory_step.prompt_token_ids = chat_message.prompt_token_ids
-            if hasattr(chat_message, 'response_token_ids'):
-                memory_step.response_token_ids = chat_message.response_token_ids
-            elif hasattr(chat_message, 'token_ids'):
-                memory_step.response_token_ids = chat_message.token_ids
-            # 尝试从 choices 中提取 (vLLM 格式)
-            elif hasattr(chat_message, 'choices') and chat_message.choices:
-                choice = chat_message.choices[0] if isinstance(chat_message.choices, list) else chat_message.choices
-                if hasattr(choice, 'token_ids'):
-                    memory_step.response_token_ids = choice.token_ids
+            # 捕获 token_ids (从 raw response 中提取，vLLM v0.10.2+ 格式)
+            if chat_message.raw is not None:
+                # prompt_token_ids: 输入部分的 token IDs (经过 chat 模板处理后)
+                if hasattr(chat_message.raw, 'prompt_token_ids'):
+                    memory_step.prompt_token_ids = chat_message.raw.prompt_token_ids
+                # token_ids: 生成部分的 token IDs (位于 choices 中)
+                if hasattr(chat_message.raw, 'choices') and chat_message.raw.choices:
+                    choice = chat_message.raw.choices[0] if isinstance(chat_message.raw.choices, list) else chat_message.raw.choices
+                    if hasattr(choice, 'token_ids'):
+                        memory_step.response_token_ids = choice.token_ids
 
             self.logger.log_markdown(
                 content=output_text or "",
@@ -507,6 +505,18 @@ class TreeAgent(CodeAgent):
 
             memory_step.token_usage = chat_message.token_usage
             memory_step.model_output = output_text
+
+            # 捕获 token_ids (从 raw response 中提取，vLLM v0.10.2+ 格式)
+            if chat_message.raw is not None:
+                # prompt_token_ids: 输入部分的 token IDs (经过 chat 模板处理后)
+                if hasattr(chat_message.raw, 'prompt_token_ids'):
+                    memory_step.prompt_token_ids = chat_message.raw.prompt_token_ids
+                # token_ids: 生成部分的 token IDs (位于 choices 中)
+                if hasattr(chat_message.raw, 'choices') and chat_message.raw.choices:
+                    choice = chat_message.raw.choices[0] if isinstance(chat_message.raw.choices, list) else chat_message.raw.choices
+                    if hasattr(choice, 'token_ids'):
+                        memory_step.response_token_ids = choice.token_ids
+
         except Exception as e:
             raise AgentGenerationError(f"Error in generating model output:\n{e}", self.logger) from e
 
