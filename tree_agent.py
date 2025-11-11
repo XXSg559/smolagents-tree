@@ -717,15 +717,27 @@ You have been provided with these additional arguments, that you can access dire
     main_agent.memory.steps.append(TaskStep(task=main_agent.task))
     main_agent.python_executor.send_variables(variables=main_agent.state)
     main_agent.python_executor.send_tools({**main_agent.tools, **main_agent.managed_agents})
-    ### main loop ###
-    active_agents = [main_agent]
-    finished_agents: list[TreeAgent] = []
-    step_number = 1
+    ### main loop - 完全异步的树遍历 (每个分支独立运行) ###
     max_step = main_agent.max_steps
     tree_node_counter = [0]  # 使用 list 以便在嵌套函数中修改
-    while active_agents and step_number <= max_step:
-        next_agents: list[TreeAgent] = []
-        for agent in active_agents:
+    finished_agents: list[TreeAgent] = []
+    pending_tasks = []  # 存储所有正在运行的分支 tasks
+
+    async def run_single_branch(agent: TreeAgent, start_step: int = 1):
+        """
+        异步运行单个分支直到完成或达到 max_steps
+
+        每个分支完全独立运行，不等待其他分支
+        当遇到分叉点时，会递归启动新的分支 tasks
+        """
+        branch_id = agent._agent_id[:8]
+        branch_start_time = time.time()
+        print(f"[{branch_start_time:.2f}] 🚀 分支 {branch_id} 启动 (step {start_step})")
+
+        step_number = start_step
+
+        while step_number <= max_step:
+            # 运行单步
             branch_results = await _training_rollout_async_stream(
                 agent,
                 step_number,
@@ -733,28 +745,66 @@ You have been provided with these additional arguments, that you can access dire
                 tree_node_counter=tree_node_counter,
                 enable_step_level_branching=enable_step_level_branching,
             )
+
+            # 处理分支结果
+            found_final = False
+            new_branches = []
+
             for branch_agent, is_final in branch_results:
                 if is_final:
+                    # 第一个到达终点的分支完成，其他分支也标记为 final
                     finished_agents.append(branch_agent)
+                    found_final = True
                 else:
-                    next_agents.append(branch_agent)
-        active_agents = next_agents
-        step_number += 1
+                    new_branches.append(branch_agent)
 
-    ### handle max steps reached ###
-    # 对于超时的 agents，调用 _handle_max_steps_reached 生成最终答案
-    for leftover in active_agents:
-        leftover._handle_max_steps_reached(task)
-        # 标记最后一步为最终答案
-        if leftover.memory.steps:
-            last_step = leftover.memory.steps[-1]
-            last_step.is_final_answer = True
-            # 将 action_output 也放到 observations 中,以便在 to_messages() 时显示
-            if last_step.action_output and not last_step.observations:
-                last_step.observations = str(last_step.action_output)
-        
-        finished_agents.append(leftover)
-    
+            # 如果到达终点，结束当前分支
+            if found_final:
+                # 注意: 如果 branch_results 有多个结果，部分可能未完成
+                # 这些未完成的分支会在 new_branches 中
+                break
+
+            # 如果产生了多个新分支，启动子任务
+            if len(new_branches) > 1:
+                # 第一个分支继续当前 task
+                agent = new_branches[0]
+
+                # 其他分支启动新的独立 tasks
+                for branch_agent in new_branches[1:]:
+                    branch_task = asyncio.create_task(
+                        run_single_branch(branch_agent, start_step=step_number + 1)
+                    )
+                    pending_tasks.append(branch_task)
+
+            elif len(new_branches) == 1:
+                # 只有一个分支，继续运行
+                agent = new_branches[0]
+            else:
+                # 没有新分支（异常情况），结束
+                break
+
+            step_number += 1
+
+        # 处理超时的分支（达到 max_steps 但未完成）
+        if step_number > max_step and agent:
+            agent._handle_max_steps_reached(task)
+            if agent.memory.steps:
+                last_step = agent.memory.steps[-1]
+                last_step.is_final_answer = True
+                if last_step.action_output and not last_step.observations:
+                    last_step.observations = str(last_step.action_output)
+            finished_agents.append(agent)
+
+        branch_end_time = time.time()
+        print(f"[{branch_end_time:.2f}] ✅ 分支 {branch_id} 完成 (耗时 {branch_end_time - branch_start_time:.2f}s)")
+
+    # 启动初始分支
+    initial_task = asyncio.create_task(run_single_branch(main_agent))
+    pending_tasks.append(initial_task)
+
+    # 等待所有分支完成
+    await asyncio.gather(*pending_tasks, return_exceptions=True)
+
     ### output ###
     # 为每个 finished agent 构建完整的轨迹数据
     all_results = []
@@ -817,7 +867,12 @@ async def _training_rollout_async_stream(
     now_step.tree_node_id = tree_node_counter[0]
     tree_node_counter[0] += 1
 
-    now_step = agent._generate_model_output(now_step)
+    # 使用 asyncio.to_thread 使 LLM 调用异步化，避免阻塞 event loop
+    llm_start = time.time()
+    now_step = await asyncio.to_thread(agent._generate_model_output, now_step)
+    llm_time = time.time() - llm_start
+    print(f"  └─ LLM 调用耗时: {llm_time:.2f}s (step {step_number})")
+
     now_step = agent._parse_output(now_step)
 
     branch_agents: list[TreeAgent] = [agent]
@@ -917,9 +972,17 @@ async def _training_rollout_async_stream(
 
         return events, is_final
 
-    branch_results = await asyncio.gather(
-        *(asyncio.create_task(_run_branch(branch_agent, idx)) for idx, branch_agent in enumerate(branch_agents))
-    )
+    # 并行执行所有分支（不等待全部完成）
+    # 返回 (agent, is_final) 列表
+    tasks = [
+        asyncio.create_task(_run_branch(branch_agent, idx))
+        for idx, branch_agent in enumerate(branch_agents)
+    ]
+
+    # 使用 as_completed 逐个返回完成的分支，而不是等待全部完成
+    # 但为了保持接口兼容，这里仍然用 gather
+    # 如果要真正的流式返回，需要改 run_single_branch 的逻辑
+    branch_results = await asyncio.gather(*tasks)
 
     return [(agent, is_final) for agent, (_, is_final) in zip(branch_agents, branch_results)]
 
