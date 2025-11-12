@@ -815,9 +815,12 @@ You have been provided with these additional arguments, that you can access dire
         if agent.memory.steps:
             last_step = agent.memory.steps[-1]
             if hasattr(last_step, 'action_output') and last_step.action_output:
-                # 简单评估: 有输出就给 1.0，后续可以改进
-                final_reward = 1.0
-                # final_reward = compute_rewrad(last_step.action_output, task)
+                if compute_reward is None:
+                    raise ValueError(
+                        "compute_reward function is required but not provided. "
+                        "Please pass compute_reward parameter to tree_training_rollout_async."
+                    )
+                final_reward = compute_reward(last_step.action_output, task)
 
         # 2. 构建结果字典 (先不构建 triplets,等 reward 回传后再构建)
         result = {
