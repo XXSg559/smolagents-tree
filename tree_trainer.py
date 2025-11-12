@@ -96,13 +96,13 @@ class TreeAgentTrainer(AgentLightningTrainer):
         if self.prune_by == "advantage":
             # 使用 advantages (已经计算好)
             if "advantages" not in batch.batch:
-                print("⚠️  Warning: advantages not found in batch, skipping pruning")
+                # print("⚠️  Warning: advantages not found in batch, skipping pruning")
                 return batch
             quality_scores = batch.batch["advantages"]
         elif self.prune_by == "reward":
             # 使用 token_level_rewards 的总和
             if "token_level_rewards" not in batch.batch:
-                print("⚠️  Warning: token_level_rewards not found in batch, skipping pruning")
+                # print("⚠️  Warning: token_level_rewards not found in batch, skipping pruning")
                 return batch
             quality_scores = batch.batch["token_level_rewards"].sum(dim=-1)
         else:
@@ -139,10 +139,10 @@ class TreeAgentTrainer(AgentLightningTrainer):
             metrics["tree_pruning/kept_quality_min"] = kept_scores.min().item()
             metrics["tree_pruning/kept_quality_max"] = kept_scores.max().item()
 
-            print(f"🌳 Tree Pruning: removed {num_pruned}/{len(quality_scores)} samples")
-            print(f"   Kept samples with {self.prune_by} >= {self.min_advantage_threshold}")
-            print(f"   Quality range: [{metrics['tree_pruning/kept_quality_min']:.3f}, "
-                  f"{metrics['tree_pruning/kept_quality_max']:.3f}]")
+            # print(f"🌳 Tree Pruning: removed {num_pruned}/{len(quality_scores)} samples")
+            # print(f"   Kept samples with {self.prune_by} >= {self.min_advantage_threshold}")
+            # print(f"   Quality range: [{metrics['tree_pruning/kept_quality_min']:.3f}, "
+            #       f"{metrics['tree_pruning/kept_quality_max']:.3f}]")
 
         # 7. 返回剪枝后的 batch
         keep_indices = torch.tensor(good_indices, dtype=torch.long)
