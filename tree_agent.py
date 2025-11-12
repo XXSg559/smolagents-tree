@@ -873,7 +873,15 @@ async def _training_rollout_async_stream(
     llm_time = time.time() - llm_start
     print(f"  └─ LLM 调用耗时: {llm_time:.2f}s (step {step_number})")
 
-    now_step = agent._parse_output(now_step)
+    # 解析输出，捕获解析错误
+    try:
+        now_step = agent._parse_output(now_step)
+    except AgentGenerationError as e:
+        # 生成错误是实现问题，直接抛出
+        raise e
+    except AgentError as e:
+        # 解析错误（如 AgentParsingError）记录到 step，继续执行
+        now_step.error = e
 
     branch_agents: list[TreeAgent] = [agent]
 
@@ -917,8 +925,12 @@ async def _training_rollout_async_stream(
 
         try:
             await asyncio.to_thread(_run_sync)
-        except AgentExecutionError as exc:
-            branch_step.error = exc
+        except AgentGenerationError as e:
+            # 生成错误是实现问题，直接抛出
+            raise e
+        except AgentError as e:
+            # 其他 AgentError（包括 AgentExecutionError, AgentParsingError 等）记录到 step
+            branch_step.error = e
 
         branch_agent._finalize_step(branch_step)
         branch_agent.memory.steps.append(branch_step)
