@@ -35,28 +35,20 @@ class TreeLitAgent(LitAgent):
     """
     TreeAgent 的 Agent-Lightning 适配器
 
-    将树状 rollout 转换为 Agent-Lightning 的 Span 格式，
-    支持样本剪枝和奖励回传。
+    将树状 rollout 转换为 Agent-Lightning 的 Span 格式。
     """
     def __init__(
         self,
         temperature: float = 1.0,
         enable_step_level_branching: bool = False,
-        min_reward_threshold: float = 0.3,
-        min_branches_to_keep: int = 1,
-        prune_enabled: bool = True,
         tokenizer: Any = None,
     ):
         """
         初始化 TreeLitAgent
 
         Args:
-            model_id: LLM 模型 ID
             temperature: 采样温度
             enable_step_level_branching: 是否启用 step-level 分支
-            min_reward_threshold: 剪枝阈值，低于此奖励的分支会被剪除
-            min_branches_to_keep: 即使低于阈值，也保留的最小分支数
-            prune_enabled: 是否启用剪枝
             tokenizer: Hugging Face tokenizer 实例，用于将 messages 转换为 token_ids
 
         Token IDs 说明:
@@ -84,9 +76,6 @@ class TreeLitAgent(LitAgent):
         super().__init__()
         self.temperature = temperature
         self.enable_step_level_branching = enable_step_level_branching
-        self.min_reward_threshold = min_reward_threshold
-        self.min_branches_to_keep = min_branches_to_keep
-        self.prune_enabled = prune_enabled
         self.tokenizer = tokenizer
 
     async def training_rollout_async(
@@ -147,15 +136,7 @@ class TreeLitAgent(LitAgent):
             # 没有结果，返回 None（依赖 tracer）
             return None
 
-        # 2. 样本剪枝：移除质量差的分支
-        if self.prune_enabled:
-            results = self._prune_bad_branches(results)
-
-        if not results:
-            # 剪枝后没有结果
-            return None
-
-        # 3. 转换所有分支为 Span 格式
+        # 2. 转换所有分支为 Span 格式（不剪枝，保留给 GRPO 处理）
         all_spans = []
 
         # 获取 rollout 信息
@@ -182,89 +163,8 @@ class TreeLitAgent(LitAgent):
             all_spans.extend(branch_spans)
 
         # 4. 返回所有 spans
-        # GRPO 算法会自动从这些 spans 计算优势
+        # GRPO 算法会自动从这些 spans 计算优势并处理样本权重
         return all_spans
-
-    def _prune_bad_branches(self, all_results: List[dict]) -> List[dict]:
-        """
-        样本剪枝：移除所有叶子节点都表现不佳的分支
-
-        策略:
-        1. 按 final_reward 排序
-        2. 移除低于阈值的分支
-        3. 确保至少保留 min_branches_to_keep 个分支
-
-        Args:
-            all_results: 所有分支的 rollout 结果
-
-        Returns:
-            剪枝后的结果列表
-        """
-        # 按奖励排序（降序）
-        sorted_results = sorted(
-            all_results,
-            key=lambda x: x["final_reward"],
-            reverse=True
-        )
-
-        # 计算每个分支的子树质量
-        for result in sorted_results:
-            result["_subtree_quality"] = self._calculate_subtree_quality(result)
-
-        # 过滤低于阈值的分支
-        good_branches = [
-            r for r in sorted_results
-            if r["_subtree_quality"] >= self.min_reward_threshold
-        ]
-
-        # 确保至少保留 min_branches_to_keep 个分支
-        if len(good_branches) < self.min_branches_to_keep:
-            good_branches = sorted_results[:self.min_branches_to_keep]
-
-        num_pruned = len(all_results) - len(good_branches)
-        if num_pruned > 0:
-            print(f"🌳 Pruned {num_pruned}/{len(all_results)} branches")
-            print(f"   Kept branches with quality >= {self.min_reward_threshold}")
-            for idx, r in enumerate(good_branches):
-                print(f"   - Branch {idx}: quality={r['_subtree_quality']:.3f}, "
-                      f"reward={r['final_reward']:.3f}")
-
-        return good_branches
-
-    def _calculate_subtree_quality(self, result: dict) -> float:
-        """
-        计算分支的子树质量
-
-        当前实现: 使用 final_reward 作为质量分数
-
-        未来改进:
-        - 考虑所有叶子节点的平均奖励
-        - 考虑路径长度（更长路径可能更有价值）
-        - 考虑子代理调用的复杂度
-
-        Args:
-            result: 单个分支的 rollout 结果
-
-        Returns:
-            质量分数 (0.0 - 1.0)
-        """
-        # 当前简单实现: final_reward 即为质量分数
-        quality = result["final_reward"]
-
-        # 可选: 结合其他因素
-        metadata = result.get("metadata", {})
-
-        # 惩罚太短的轨迹（可能没有充分探索）
-        total_steps = metadata.get("total_steps", 0)
-        if total_steps < 2:
-            quality *= 0.5
-
-        # 奖励有 sub agent 调用的轨迹（更复杂）
-        if metadata.get("has_sub_agents", False):
-            quality *= 1.1  # 10% 加成
-
-        # 限制在 [0, 1] 范围
-        return max(0.0, min(1.0, quality))
 
     def _convert_to_spans(
         self,
