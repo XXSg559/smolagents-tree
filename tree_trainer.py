@@ -52,8 +52,6 @@ class TreeAgentTrainer(AgentLightningTrainer):
     def __init__(
         self,
         prune_enabled: bool = True,
-        min_advantage_threshold: float = -1.0,
-        min_branches_to_keep: int = 1,
         prune_by: str = "advantage",  # "advantage" 或 "reward"
         **kwargs
     ):
@@ -62,25 +60,20 @@ class TreeAgentTrainer(AgentLightningTrainer):
 
         Args:
             prune_enabled: 是否启用剪枝
-            min_advantage_threshold: 剪枝阈值，低于此 advantage 的样本会被移除
-            min_branches_to_keep: 即使低于阈值，也保留的最小样本数
             prune_by: 剪枝依据 ("advantage" 或 "reward")
             **kwargs: 传递给 AgentLightningTrainer 的其他参数
         """
         super().__init__(**kwargs)
         self.prune_enabled = prune_enabled
-        self.min_advantage_threshold = min_advantage_threshold
-        self.min_branches_to_keep = min_branches_to_keep
         self.prune_by = prune_by
 
     def _prune_low_quality_samples(self, batch: DataProto, metrics: Dict) -> DataProto:
         """
-        剪枝低质量样本
+        剪枝低质量样本（读取 tree_lit_agent 标记的 should_prune）
 
         策略:
-        1. 根据 advantage 或 reward 排序
-        2. 移除低于阈值的样本
-        3. 确保至少保留 min_branches_to_keep 个样本
+        路径级剪枝 - 对每个序列，遇到第一个 should_prune=True 的节点，
+        保留该节点，但丢弃其之后的所有节点
 
         Args:
             batch: 包含 advantages 的数据批次
@@ -92,59 +85,68 @@ class TreeAgentTrainer(AgentLightningTrainer):
         if not self.prune_enabled:
             return batch
 
-        # 1. 提取剪枝依据
-        if self.prune_by == "advantage":
-            # 使用 advantages (已经计算好)
-            if "advantages" not in batch.batch:
-                # print("⚠️  Warning: advantages not found in batch, skipping pruning")
-                return batch
-            quality_scores = batch.batch["advantages"]
-        elif self.prune_by == "reward":
-            # 使用 token_level_rewards 的总和
-            if "token_level_rewards" not in batch.batch:
-                # print("⚠️  Warning: token_level_rewards not found in batch, skipping pruning")
-                return batch
-            quality_scores = batch.batch["token_level_rewards"].sum(dim=-1)
-        else:
-            raise ValueError(f"Invalid prune_by: {self.prune_by}")
+        # 1. 读取 should_prune 标记（由 tree_agent.py 设置）
+        should_prune_flags = batch.non_tensor_batch.get("should_prune", None)
 
-        # 2. 计算质量分数 (如果是多维的，取平均)
-        if quality_scores.dim() > 1:
-            # 对于序列级别的 advantage/reward，取平均或总和
-            quality_scores = quality_scores.mean(dim=-1)
+        if should_prune_flags is None:
+            return batch
 
-        # 3. 根据质量分数排序
-        sorted_indices = torch.argsort(quality_scores, descending=True)
+        # 2. 路径级剪枝：遇到第一个 True，保留该节点，丢弃之后的
+        # 注意: batch 中的样本是按照 rollout 生成顺序排列的
+        # 每个完整的 rollout 路径是连续的样本序列
 
-        # 4. 过滤低于阈值的样本
+        # 获取 trace_id (rollout_id) 和 sequence_id 来分组路径
+        # 一条完整路径由 (trace_id, sequence_id) 唯一标识
+        trace_ids = batch.non_tensor_batch.get("trace_id", None)
+        sequence_ids = batch.non_tensor_batch.get("sequence_id", None)
+
         good_indices = []
-        for idx in sorted_indices.tolist():
-            if quality_scores[idx] >= self.min_advantage_threshold:
-                good_indices.append(idx)
 
-        # 5. 确保至少保留 min_branches_to_keep 个样本
-        if len(good_indices) < self.min_branches_to_keep:
-            good_indices = sorted_indices[:self.min_branches_to_keep].tolist()
+        if trace_ids is not None and sequence_ids is not None:
+            # 按 (trace_id, sequence_id) 分组处理每条路径
+            from collections import defaultdict
+            path_groups = defaultdict(list)
 
-        num_pruned = len(quality_scores) - len(good_indices)
+            for idx, (trace_id, seq_id) in enumerate(zip(trace_ids, sequence_ids)):
+                path_groups[(trace_id, seq_id)].append(idx)
 
-        # 6. 记录剪枝统计
+            # 对每条路径进行剪枝
+            for path_key, indices in path_groups.items():
+                # 按索引顺序处理（保证时间顺序）
+                indices = sorted(indices)
+
+                for idx in indices:
+                    good_indices.append(idx)
+                    # 遇到第一个 should_prune=True，保留它但丢弃后续
+                    if should_prune_flags[idx]:
+                        break
+        else:
+            # 如果没有 trace_id 或 sequence_id 信息，fallback 到简单过滤
+            good_indices = [idx for idx, flag in enumerate(should_prune_flags) if not flag]
+
+        # 3. 如果没有样本被剪枝，直接返回
+        if len(good_indices) == len(should_prune_flags):
+            return batch
+
+        num_pruned = len(should_prune_flags) - len(good_indices)
+
+        # 4. 记录剪枝统计
         if num_pruned > 0:
             metrics["tree_pruning/n_samples_pruned"] = num_pruned
             metrics["tree_pruning/n_samples_kept"] = len(good_indices)
-            metrics["tree_pruning/prune_ratio"] = num_pruned / len(quality_scores)
+            metrics["tree_pruning/prune_ratio"] = num_pruned / len(should_prune_flags)
 
-            kept_scores = quality_scores[good_indices]
-            metrics["tree_pruning/kept_quality_mean"] = kept_scores.mean().item()
-            metrics["tree_pruning/kept_quality_min"] = kept_scores.min().item()
-            metrics["tree_pruning/kept_quality_max"] = kept_scores.max().item()
+            # 如果有 quality_scores，记录统计信息
+            if self.prune_by == "advantage" and "advantages" in batch.batch:
+                quality_scores = batch.batch["advantages"]
+                if quality_scores.dim() > 1:
+                    quality_scores = quality_scores.mean(dim=-1)
+                kept_scores = quality_scores[good_indices]
+                metrics["tree_pruning/kept_quality_mean"] = kept_scores.mean().item()
+                metrics["tree_pruning/kept_quality_min"] = kept_scores.min().item()
+                metrics["tree_pruning/kept_quality_max"] = kept_scores.max().item()
 
-            # print(f"🌳 Tree Pruning: removed {num_pruned}/{len(quality_scores)} samples")
-            # print(f"   Kept samples with {self.prune_by} >= {self.min_advantage_threshold}")
-            # print(f"   Quality range: [{metrics['tree_pruning/kept_quality_min']:.3f}, "
-            #       f"{metrics['tree_pruning/kept_quality_max']:.3f}]")
-
-        # 7. 返回剪枝后的 batch
+        # 5. 返回剪枝后的 batch
         keep_indices = torch.tensor(good_indices, dtype=torch.long)
         return batch[keep_indices]
 

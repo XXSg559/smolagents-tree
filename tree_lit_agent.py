@@ -96,15 +96,15 @@ class TreeLitAgent(LitAgent):
             List[Span]: Agent-Lightning 格式的 trace spans
         """
         # 0. 从 resources 获取 model (Trainer 自动通过 LLMProxy 提供)
-        llm = resources["main_llm"]
+        llm = resources.get("main_llm", None)
         if llm:
-            # agent-lightning v1 模式
+            # agent-lightning v1 模式（使用 VERL ProxyLLM）
             model = LiteLLMModel(
-                model_id=llm.model,  
-                api_base=llm.get_base_url(rollout.rollout_id, rollout.attempt.attempt_id)        
+                model_id=llm.model,
+                api_base=llm.get_base_url(rollout.rollout_id, rollout.attempt.attempt_id)
             )
         else:
-            # 兼容模式: 如果没有 resources，使用默认配置（需要手动启动 vLLM Server）
+            # 如果没有 resources，报错
             raise ValueError(
                 "resources['llm'] not found. "
                 "Make sure Trainer is configured with llm_config."
@@ -136,7 +136,7 @@ class TreeLitAgent(LitAgent):
             # 没有结果，返回 None（依赖 tracer）
             return None
 
-        # 2. 转换所有分支为 Span 格式（不剪枝，保留给 GRPO 处理）
+        # 2. 转换所有分支为 Span 格式
         all_spans = []
 
         # 获取 rollout 信息
@@ -162,8 +162,9 @@ class TreeLitAgent(LitAgent):
 
             all_spans.extend(branch_spans)
 
-        # 4. 返回所有 spans
-        # GRPO 算法会自动从这些 spans 计算优势并处理样本权重
+        # 4. 返回所有 spans（包含剪枝标记）
+        # should_prune 标记已经在 tree_agent.py 的 reward backpropagation 阶段设置
+        # tree_trainer 会根据 should_prune 标记来过滤样本
         return all_spans
 
     def _convert_to_spans(
@@ -294,6 +295,13 @@ class TreeLitAgent(LitAgent):
             "is_final": metadata.get("is_final", False),
             "has_error": metadata.get("has_error", False),
             "is_sub_agent": metadata.get("is_sub_agent", False),
+
+            # 树结构元数据（用于剪枝）
+            "tree_node_id": metadata.get("tree_node_id", None),
+            "parent_tree_node_id": metadata.get("parent_tree_node_id", None),
+
+            # 剪枝标记（从 tree_agent.py 的 reward backpropagation 阶段读取）
+            "should_prune": metadata.get("should_prune", False),
 
             # Token IDs (训推一致性)
             "prompt_token_ids": prompt.get("token_ids", []),

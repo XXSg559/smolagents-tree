@@ -660,18 +660,17 @@ import smolagents.agents as _smol_agents_module
 setattr(_smol_agents_module, "TreeAgent", TreeAgent)
 
 async def tree_training_rollout_async(
-        main_agent: TreeAgent | None,
+        main_agent: TreeAgent,
+        compute_reward: Callable[[Any, Any], float],
         task: Any,
         resources:  None,
         rollout: Any,
         temperature: float = 1.0,
         enable_step_level_branching: bool = False,
-        compute_reward: Optional[Callable[[Any, Any], float]] = None,
         tokenizer: Any = None,
+        min_reward_threshold: float = 0.0,
     ) -> Any:
-    # This is a case specific training rollout function for TreeAgent
-    triplets = []  
-    conversation_history = []  
+    # This is a case specific training rollout function for TreeAgent 
     # 兼容以前的实现
     if main_agent is None:
         model = LiteLLMModel(
@@ -815,11 +814,6 @@ You have been provided with these additional arguments, that you can access dire
         if agent.memory.steps:
             last_step = agent.memory.steps[-1]
             if hasattr(last_step, 'action_output') and last_step.action_output:
-                if compute_reward is None:
-                    raise ValueError(
-                        "compute_reward function is required but not provided. "
-                        "Please pass compute_reward parameter to tree_training_rollout_async."
-                    )
                 final_reward = compute_reward(last_step.action_output, task)
 
         # 2. 构建结果字典 (先不构建 triplets,等 reward 回传后再构建)
@@ -836,9 +830,9 @@ You have been provided with these additional arguments, that you can access dire
         }
         all_results.append(result)
 
-    # 3. 树内 reward 回传 (新增)
+    # 3. 树内 reward 回传并标记剪枝 (新增)
     shared_map = identify_shared_nodes(all_results)
-    backpropagate_tree_rewards(all_results, shared_map)
+    backpropagate_tree_rewards(all_results, shared_map, min_reward_threshold)
 
     # 4. 构建 triplets (在 reward 回传之后)
     for result in all_results:
@@ -1124,6 +1118,9 @@ def build_triplets_from_agent(agent: TreeAgent, tokenizer: Any = None) -> list:
                 "metadata": {
                     "agent_name": agent.name or "main_agent",
                     "step_number": step_num,
+                    "tree_node_id": getattr(step, 'tree_node_id', None),  # 添加树节点 ID
+                    "parent_tree_node_id": getattr(step, 'parent_tree_node_id', None),
+                    "should_prune": getattr(step, 'should_prune', False),  # 添加剪枝标记
                     "is_final": getattr(step, 'is_final_answer', False),
                     "has_error": step.error is not None
                 }
@@ -1165,7 +1162,10 @@ def build_triplets_from_agent(agent: TreeAgent, tokenizer: Any = None) -> list:
                                 "agent_name": sub_name,
                                 "parent_agent": agent.name or "main_agent",
                                 "parent_step": step_num,
+                                "parent_tree_node_id": getattr(step, 'tree_node_id', None),  # 父节点 ID
                                 "step_number": sub_step.step_number,
+                                "tree_node_id": getattr(sub_step, 'tree_node_id', None),  # Sub agent 的节点 ID
+                                "should_prune": getattr(sub_step, 'should_prune', False),  # 添加剪枝标记
                                 "is_sub_agent": True,
                                 "has_error": sub_step.error is not None
                             }
@@ -1391,9 +1391,13 @@ def identify_shared_nodes(all_results: List[dict]) -> Dict[int, List[int]]:
 
     return shared_map
 
-def backpropagate_tree_rewards(all_results: List[dict], shared_map: Dict[int, List[int]]):
+def backpropagate_tree_rewards(
+    all_results: List[dict],
+    shared_map: Dict[int, List[int]],
+    min_reward_threshold: float = 0.0
+):
     """
-    基于 tree_node_id 回传 reward
+    基于 tree_node_id 回传 reward 并标记需要剪枝的节点
 
     策略:
     1. 为每个 tree_node_id 计算 reward:
@@ -1401,10 +1405,13 @@ def backpropagate_tree_rewards(all_results: List[dict], shared_map: Dict[int, Li
        - 共享节点: mean(所有包含该节点的分支的 final_rewards)
     2. 为每个 step 分配 reward:
        - 根据 step.tree_node_id 查找对应的 reward
+    3. 标记需要剪枝的 step:
+       - 如果 computed_reward < min_reward_threshold，标记 should_prune=True
 
     Args:
         all_results: 所有分支的结果列表
         shared_map: 共享节点映射 {tree_node_id: [branch_0, branch_1, ...]}
+        min_reward_threshold: 最小 reward 阈值，低于此值的节点会被标记为需要剪枝
     """
     # 1. 计算每个 tree_node_id 的 reward
     node_rewards = {}  # {tree_node_id: computed_reward}
@@ -1438,7 +1445,7 @@ def backpropagate_tree_rewards(all_results: List[dict], shared_map: Dict[int, Li
             if tree_node_id not in node_rewards:
                 node_rewards[tree_node_id] = final_reward
 
-    # 2. 为每个分支的每个 step 分配 reward
+    # 2. 为每个分支的每个 step 分配 reward 并标记是否需要剪枝
     for result in all_results:
         agent = result["agent"]
 
@@ -1455,10 +1462,13 @@ def backpropagate_tree_rewards(all_results: List[dict], shared_map: Dict[int, Li
                 result["final_reward"]  # fallback
             )
 
-    print(f"🌳 Reward backpropagation:")
-    print(f"   - Total branches: {len(all_results)}")
-    print(f"   - Shared nodes: {len(shared_map)}")
-    print(f"   - Total nodes: {len(node_rewards)}")
+            # 标记是否需要剪枝（基于 computed_reward）
+            step.should_prune = step.computed_reward < min_reward_threshold
+
+    # print(f"🌳 Reward backpropagation:")
+    # print(f"   - Total branches: {len(all_results)}")
+    # print(f"   - Shared nodes: {len(shared_map)}")
+    # print(f"   - Total nodes: {len(node_rewards)}")
     if shared_map:
         print(f"   - Shared tree_node_ids: {sorted(list(shared_map.keys()))}")
 
