@@ -965,6 +965,14 @@ async def _training_rollout_async_stream(
                         if getattr(step, "error", None) is not None:
                             memo[id(step.error)] = step.error
 
+                    # 为 sub-agent 的每个 step 分配 tree_node_id
+                    # 使其成为树中的独立节点，参与 reward 回传
+                    for sub_step in new_steps:
+                        if isinstance(sub_step, ActionStep):
+                            sub_step.tree_node_id = tree_node_counter[0]
+                            sub_step.parent_tree_node_id = branch_step.tree_node_id
+                            tree_node_counter[0] += 1
+
                     branch_agent._sub_agent_memories[step_number][name] = {
                         'steps': copy.deepcopy(new_steps, memo),
                         'full_memory': copy.deepcopy(sub_agent.memory, memo),
@@ -1081,7 +1089,8 @@ def build_triplets_from_agent(agent: TreeAgent, tokenizer: Any = None) -> list:
                 pass
 
         # Priority 3: Empty lists
-        return [], []
+        # Should RAISE
+        raise ValueError("No token IDs available from API or tokenizer.")
 
     triplets = []
 
@@ -1107,11 +1116,11 @@ def build_triplets_from_agent(agent: TreeAgent, tokenizer: Any = None) -> list:
 
             triplet = {
                 "prompt": {
-                    "messages": messages_until_step,
+                    # "messages": messages_until_step,
                     "token_ids": prompt_token_ids
                 },
                 "response": {
-                    "content": step.model_output,
+                    # "content": step.model_output,
                     "token_ids": response_token_ids
                 },
                 "reward": getattr(step, 'computed_reward', None),  # 使用回传后的 reward
@@ -1129,9 +1138,6 @@ def build_triplets_from_agent(agent: TreeAgent, tokenizer: Any = None) -> list:
 
         # 2. 添加 sub agent 的 triplets (如果这一步调用了 sub agent)
         if step_num in agent._sub_agent_memories:
-            # Sub agent 使用父节点的 computed_reward
-            parent_reward = getattr(step, 'computed_reward', None)
-
             for sub_name, sub_data in agent._sub_agent_memories[step_num].items():
                 sub_steps = sub_data['steps']
 
@@ -1150,14 +1156,15 @@ def build_triplets_from_agent(agent: TreeAgent, tokenizer: Any = None) -> list:
 
                         sub_triplet = {
                             "prompt": {
-                                "messages": sub_step.model_input_messages,
+                                # "messages": sub_step.model_input_messages,
                                 "token_ids": sub_prompt_token_ids
                             },
                             "response": {
-                                "content": sub_step.model_output,
+                                # "content": sub_step.model_output,
                                 "token_ids": sub_response_token_ids
                             },
-                            "reward": parent_reward,  # Sub agent 继承父节点 reward
+                            # Sub agent 使用自己的 computed_reward（通过 reward 回传获得）
+                            "reward": getattr(sub_step, 'computed_reward', None),
                             "metadata": {
                                 "agent_name": sub_name,
                                 "parent_agent": agent.name or "main_agent",
@@ -1380,6 +1387,21 @@ def identify_shared_nodes(all_results: List[dict]) -> Dict[int, List[int]]:
 
             node_to_branches[tree_node_id].append(branch_idx)
 
+        # 遍历 sub-agent 的 steps（它们也是树中的独立节点）
+        if hasattr(agent, '_sub_agent_memories'):
+            for step_num, sub_agents in agent._sub_agent_memories.items():
+                for sub_name, sub_data in sub_agents.items():
+                    for sub_step in sub_data['steps']:
+                        if not hasattr(sub_step, 'tree_node_id'):
+                            continue
+
+                        tree_node_id = sub_step.tree_node_id
+
+                        if tree_node_id not in node_to_branches:
+                            node_to_branches[tree_node_id] = []
+
+                        node_to_branches[tree_node_id].append(branch_idx)
+
     # 只保留被多个分支共享的节点
     shared_map = {}
     for tree_node_id, branches in node_to_branches.items():
@@ -1403,10 +1425,16 @@ def backpropagate_tree_rewards(
     1. 为每个 tree_node_id 计算 reward:
        - 非共享节点: 使用该分支的 final_reward
        - 共享节点: mean(所有包含该节点的分支的 final_rewards)
-    2. 为每个 step 分配 reward:
-       - 根据 step.tree_node_id 查找对应的 reward
-    3. 标记需要剪枝的 step:
-       - 如果 computed_reward < min_reward_threshold，标记 should_prune=True
+    2. 构建树结构并计算 subtree max reward:
+       - 对每个节点，计算其所有后代叶子节点的最大 final_reward
+    3. 为每个 step 分配 reward 和剪枝标记:
+       - computed_reward: 根据 step.tree_node_id 查找对应的 reward
+       - should_prune: 如果 subtree_max_reward < min_reward_threshold，标记为 True
+
+    剪枝语义:
+    - 如果一个节点的 should_prune=True，表示该节点之后的所有后代质量都很差
+    - 在 tree_trainer.py 中，遇到第一个 should_prune=True 的节点时，
+      该节点及其之后的所有节点都会被从训练集中丢弃
 
     Args:
         all_results: 所有分支的结果列表
@@ -1445,32 +1473,89 @@ def backpropagate_tree_rewards(
             if tree_node_id not in node_rewards:
                 node_rewards[tree_node_id] = final_reward
 
-    # 2. 为每个分支的每个 step 分配 reward 并标记是否需要剪枝
+        # 处理 sub-agent 的非共享节点
+        if hasattr(agent, '_sub_agent_memories'):
+            for step_num, sub_agents in agent._sub_agent_memories.items():
+                for sub_name, sub_data in sub_agents.items():
+                    for sub_step in sub_data['steps']:
+                        if not hasattr(sub_step, 'tree_node_id'):
+                            continue
+
+                        tree_node_id = sub_step.tree_node_id
+
+                        if tree_node_id not in node_rewards:
+                            node_rewards[tree_node_id] = final_reward
+
+    # 2. 计算每个节点的 subtree_max_reward（与 node_rewards 类似，但用 max 而非 mean）
+    node_subtree_max = {}  # {tree_node_id: max_final_reward}
+
+    # 首先处理共享节点: 取 max
+    for tree_node_id, branch_ids in shared_map.items():
+        rewards_for_this_node = [all_results[branch_id]["final_reward"] for branch_id in branch_ids]
+        if rewards_for_this_node:
+            node_subtree_max[tree_node_id] = max(rewards_for_this_node)
+
+    # 然后处理非共享节点: 使用该分支的 final_reward
+    for branch_idx, result in enumerate(all_results):
+        agent = result["agent"]
+        final_reward = result["final_reward"]
+
+        for step in agent.memory.steps:
+            if hasattr(step, 'tree_node_id'):
+                tree_node_id = step.tree_node_id
+                if tree_node_id not in node_subtree_max:
+                    node_subtree_max[tree_node_id] = final_reward
+
+        # 处理 sub-agent 的非共享节点
+        if hasattr(agent, '_sub_agent_memories'):
+            for step_num, sub_agents in agent._sub_agent_memories.items():
+                for sub_name, sub_data in sub_agents.items():
+                    for sub_step in sub_data['steps']:
+                        if hasattr(sub_step, 'tree_node_id'):
+                            tree_node_id = sub_step.tree_node_id
+                            if tree_node_id not in node_subtree_max:
+                                node_subtree_max[tree_node_id] = final_reward
+
+    # 3. 为每个分支的每个 step 分配 reward 并标记是否需要剪枝
+    def assign_reward_and_prune_flag(step, fallback_reward):
+        """为一个 step 分配 reward 和剪枝标记"""
+        if not hasattr(step, 'tree_node_id'):
+            return
+
+        tree_node_id = step.tree_node_id
+
+        # 使用该节点的 computed_reward（平均或分支 reward）
+        step.computed_reward = node_rewards.get(
+            tree_node_id,
+            fallback_reward  # fallback
+        )
+
+        # 设置 subtree_max_reward（该节点能达到的最大 final_reward）
+        step.subtree_max_reward = node_subtree_max.get(tree_node_id, fallback_reward)
+
+        # 标记是否需要剪枝（基于 subtree_max_reward）
+        step.should_prune = step.subtree_max_reward < min_reward_threshold
+
     for result in all_results:
         agent = result["agent"]
 
+        # 处理主 agent 的 steps
         for step in agent.memory.steps:
-            # 跳过没有 tree_node_id 的 step（如 TaskStep）
-            if not hasattr(step, 'tree_node_id'):
-                continue
+            assign_reward_and_prune_flag(step, result["final_reward"])
 
-            tree_node_id = step.tree_node_id
-
-            # 使用该节点的 computed_reward
-            step.computed_reward = node_rewards.get(
-                tree_node_id,
-                result["final_reward"]  # fallback
-            )
-
-            # 标记是否需要剪枝（基于 computed_reward）
-            step.should_prune = step.computed_reward < min_reward_threshold
+        # 处理 sub-agent 的 steps
+        if hasattr(agent, '_sub_agent_memories'):
+            for step_num, sub_agents in agent._sub_agent_memories.items():
+                for sub_name, sub_data in sub_agents.items():
+                    for sub_step in sub_data['steps']:
+                        assign_reward_and_prune_flag(sub_step, result["final_reward"])
 
     # print(f"🌳 Reward backpropagation:")
     # print(f"   - Total branches: {len(all_results)}")
     # print(f"   - Shared nodes: {len(shared_map)}")
     # print(f"   - Total nodes: {len(node_rewards)}")
-    if shared_map:
-        print(f"   - Shared tree_node_ids: {sorted(list(shared_map.keys()))}")
+    # if shared_map:
+        # print(f"   - Shared tree_node_ids: {sorted(list(shared_map.keys()))}")
 
 
 if __name__ == "__main__":
