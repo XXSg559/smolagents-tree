@@ -95,19 +95,19 @@ class TreeAgentTrainer(AgentLightningTrainer):
         # 注意: batch 中的样本是按照 rollout 生成顺序排列的
         # 每个完整的 rollout 路径是连续的样本序列
 
-        # 获取 trace_id (rollout_id) 和 sequence_id 来分组路径
-        # 一条完整路径由 (trace_id, sequence_id) 唯一标识
+        # 获取 trace_id (rollout_id) 和 trajectory_id 来分组路径
+        # 一条完整路径由 (trace_id, trajectory_id) 唯一标识
         trace_ids = batch.non_tensor_batch.get("trace_id", None)
-        sequence_ids = batch.non_tensor_batch.get("sequence_id", None)
+        trajectory_ids = batch.non_tensor_batch.get("trajectory_id", None)
 
         good_indices = []
 
-        if trace_ids is not None and sequence_ids is not None:
-            # 按 (trace_id, sequence_id) 分组处理每条路径
+        if trace_ids is not None and trajectory_ids is not None:
+            # 按 (trace_id, trajectory_id) 分组处理每条路径
             from collections import defaultdict
             path_groups = defaultdict(list)
 
-            for idx, (trace_id, seq_id) in enumerate(zip(trace_ids, sequence_ids)):
+            for idx, (trace_id, seq_id) in enumerate(zip(trace_ids, trajectory_ids)):
                 path_groups[(trace_id, seq_id)].append(idx)
 
             # 对每条路径进行剪枝
@@ -121,7 +121,7 @@ class TreeAgentTrainer(AgentLightningTrainer):
                     if should_prune_flags[idx]:
                         break
         else:
-            # 如果没有 trace_id 或 sequence_id 信息，fallback 到简单过滤
+            # 如果没有 trace_id 或 trajectory_id 信息，fallback 到简单过滤
             good_indices = [idx for idx, flag in enumerate(should_prune_flags) if not flag]
 
         # 3. 如果没有样本被剪枝，直接返回
