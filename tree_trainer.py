@@ -67,6 +67,118 @@ class TreeAgentTrainer(AgentLightningTrainer):
         self.prune_enabled = prune_enabled
         self.prune_by = prune_by
 
+    def _compute_tree_advantage(
+        self,
+        data: DataProto,
+        epsilon: float = 1e-6,
+        norm_adv_by_std_in_grpo: bool = True,
+    ) -> DataProto:
+        """
+        树状 GRPO advantage 计算
+
+        与标准 GRPO 的区别:
+        - mean/std 基于叶子节点的 reward 计算（每条轨迹最后一个 node）
+        - 每个 node 的 advantage 用它自己的 reward（树内回传后）计算
+
+        这样做的好处:
+        - 每个 node 得到独立的 advantage，而不是整条轨迹共享同一个值
+        - 更精确的 credit assignment
+
+        Args:
+            data: 包含 token_level_rewards 和 node rewards 的数据
+            epsilon: 数值稳定性
+            norm_adv_by_std_in_grpo: 是否用 std 归一化
+
+        Returns:
+            更新后的 batch，包含 advantages 和 returns
+        """
+        from collections import defaultdict
+
+        # 1. 获取必要数据
+        uids = data.non_tensor_batch.get("uid", None)
+        trajectory_ids = data.non_tensor_batch.get("trajectory_id", None)
+        is_final_flags = data.non_tensor_batch.get("is_final", None)
+        node_rewards = data.non_tensor_batch.get("reward", None)
+        response_mask = data.batch.get("response_mask", None)
+
+        if response_mask is None:
+            response_mask = compute_response_mask(data)
+            data.batch["response_mask"] = response_mask
+        # 如果缺少树结构信息，fallback 到标准 GRPO
+        if uids is None or trajectory_ids is None or is_final_flags is None or node_rewards is None:
+            # Fallback: 使用标准 GRPO
+            # RAISE
+            raise NotImplementedError("Fallback to standard GRPO is not implemented yet.")
+
+        bsz = len(uids)
+        device = response_mask.device
+
+        # 2. 按 uid 分组，收集叶子节点的 reward
+        with torch.no_grad():
+            # uid -> list of (trajectory_id, leaf_reward)
+            uid_to_leaf_rewards = defaultdict(list)
+
+            # 找到每条轨迹的叶子节点
+            # 按 (uid, trajectory_id) 分组，取最后一个（或 is_final=True 的）
+            trajectory_groups = defaultdict(list)
+            for idx in range(bsz):
+                key = (uids[idx], trajectory_ids[idx])
+                trajectory_groups[key].append(idx)
+
+            # 对每条轨迹，找到叶子节点的 reward
+            for (uid, traj_id), indices in trajectory_groups.items():
+                # 找到叶子节点（is_final=True 或最后一个）
+                leaf_idx = None
+                for idx in indices:
+                    if is_final_flags[idx]:
+                        leaf_idx = idx
+                        break
+                if leaf_idx is None:
+                    # 如果没有标记 is_final，取最后一个
+                    leaf_idx = indices[-1]
+
+                leaf_reward = node_rewards[leaf_idx]
+                uid_to_leaf_rewards[uid].append(leaf_reward)
+
+            # 3. 计算每个 uid 的 mean 和 std
+            uid_to_mean = {}
+            uid_to_std = {}
+
+            for uid, rewards in uid_to_leaf_rewards.items():
+                if len(rewards) == 1:
+                    # 单条轨迹，不归一化
+                    uid_to_mean[uid] = 0.0
+                    uid_to_std[uid] = 1.0
+                else:
+                    rewards_tensor = torch.tensor(rewards, dtype=torch.float32)
+                    uid_to_mean[uid] = rewards_tensor.mean().item()
+                    uid_to_std[uid] = rewards_tensor.std().item()
+
+            # 4. 对每个 node，计算 advantage
+            # advantage = (node_reward - group_mean) / (group_std + epsilon)
+            node_advantages = torch.zeros(bsz, dtype=torch.float32, device=device)
+
+            for idx in range(bsz):
+                uid = uids[idx]
+                node_reward = node_rewards[idx]
+                group_mean = uid_to_mean[uid]
+                group_std = uid_to_std[uid]
+
+                if norm_adv_by_std_in_grpo:
+                    node_advantages[idx] = (node_reward - group_mean) / (group_std + epsilon)
+                else:
+                    node_advantages[idx] = node_reward - group_mean
+
+            # 5. 将 advantage 广播到 token 级别
+            # shape: (bsz,) -> (bsz, response_length)
+            token_level_advantages = node_advantages.unsqueeze(-1) * response_mask
+
+        # 6. 更新 batch
+        data.batch["advantages"] = token_level_advantages
+        data.batch["returns"] = token_level_advantages  # GRPO 中 returns = advantages
+
+        return data
+
     def _prune_low_quality_samples(self, batch: DataProto, metrics: Dict) -> DataProto:
         """
         剪枝低质量样本（读取 tree_lit_agent 标记的 should_prune）
@@ -262,7 +374,7 @@ class TreeAgentTrainer(AgentLightningTrainer):
             batch = unpad_dataproto(batch, pad_size=pad_size)
 
             # ========================================
-            # Compute Advantage (GRPO needs complete data)
+            # Compute Advantage (Tree-based GRPO)
             # ========================================
             with _timer("adv", timing_raw):
                 # if agent_mode is enabled, there is already token_level_scores
@@ -277,20 +389,16 @@ class TreeAgentTrainer(AgentLightningTrainer):
                 else:
                     batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
 
-                # compute advantages, executed on the driver process
-
+                # compute advantages using tree-based method
+                # 使用树状 GRPO: mean/std 基于叶子 reward，每个 node 用自己的 reward 计算 advantage
                 norm_adv_by_std_in_grpo = self.config.algorithm.get(
                     "norm_adv_by_std_in_grpo", True
                 )  # GRPO adv normalization factor
 
-                batch = compute_advantage(
+                batch = self._compute_tree_advantage(
                     batch,
-                    adv_estimator=self.config.algorithm.adv_estimator,
-                    gamma=self.config.algorithm.gamma,
-                    lam=self.config.algorithm.lam,
-                    num_repeat=self.config.actor_rollout_ref.rollout.n,
+                    epsilon=1e-6,
                     norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
-                    config=self.config.algorithm,
                 )
 
             # ========================================
